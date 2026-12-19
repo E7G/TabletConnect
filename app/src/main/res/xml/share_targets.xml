@@ -1,0 +1,6 @@
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <share-target android:targetClass="local.tabletshare.SendToDevice">
+        <data android:mimeType="*/*"/>
+        <category android:name="io.github.e7g.tabletconnect.SHARE_VERIFIED"/>
+    </share-target>
+</shortcuts>

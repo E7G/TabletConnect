@@ -1,0 +1,74 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.VIBRATE"/>
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE"/>
+    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <queries>
+        <intent><action android:name="android.intent.action.VIEW_DOWNLOADS" /></intent>
+    </queries>
+    <application android:label="@string/app_name" android:icon="@drawable/app_icon_v2"
+        android:theme="@style/Theme.Connect" android:allowBackup="false" android:supportsRtl="true"
+        android:enableOnBackInvokedCallback="true" android:resizeableActivity="true">
+        <provider android:name="local.tabletshare.PasteImageProvider"
+            android:authorities="${applicationId}.paste" android:exported="false"
+            android:grantUriPermissions="true"/>
+        <activity android:name="local.tabletshare.MainActivity" android:exported="true" android:launchMode="singleTop">
+            <meta-data android:name="android.app.shortcuts" android:resource="@xml/share_targets"/>
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:name="local.tabletshare.ShareTextActivity" android:label="小米剪贴板"
+            android:exported="false" android:excludeFromRecents="true" />
+        <activity android:name="local.tabletshare.SendToDevice" android:label="小米互传" android:exported="true" android:excludeFromRecents="true">
+            <intent-filter>
+                <action android:name="android.intent.action.SEND"/>
+                <action android:name="android.intent.action.SEND_MULTIPLE"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <data android:mimeType="*/*"/>
+            </intent-filter>
+        </activity>
+        <activity android:name="local.tabletshare.TilePreferencesActivity"
+            android:exported="true" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
+            android:label="互联设置" android:theme="@android:style/Theme.NoDisplay">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE_PREFERENCES"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+            </intent-filter>
+        </activity>
+        <service android:name="local.tabletshare.ConnectTile" android:label="跨端智联" android:icon="@drawable/ic_connect_tile"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:exported="true">
+            <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
+        </service>
+        <activity android:name="local.tabletshare.TransferActivity" android:exported="false" android:resizeableActivity="true" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"/>
+        <activity android:name="local.tabletshare.MirrorActivity" android:exported="false" android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout"/>
+        <activity android:name="local.tabletshare.AboutActivity" android:exported="false"/>
+        <activity android:name="local.tabletshare.AddPhoneAppActivity" android:exported="false" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize"/>
+        <activity android:name="local.tabletshare.FileNoticeActivity" android:exported="false" android:noHistory="true"/>
+        <activity android:name="local.tabletshare.TabletDesktopActivity" android:exported="false" android:resizeableActivity="true" android:configChanges="orientation|screenSize|keyboardHidden"/>
+        <activity android:name="local.tabletshare.PhoneRelayActivity" android:exported="false" android:resizeableActivity="true" android:excludeFromRecents="true" android:configChanges="orientation|screenSize|keyboardHidden"/>
+        <activity android:name="local.tabletshare.DesktopActivity" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.desktop" android:resizeableActivity="true" android:configChanges="orientation|screenSize|keyboardHidden"/>
+        <activity android:name="local.tabletshare.PhoneAppActivity" android:exported="false" android:taskAffinity="${applicationId}.phoneapp" android:resizeableActivity="true" android:documentLaunchMode="always" android:configChanges="orientation|screenSize|keyboardHidden"/>
+        <receiver android:name="local.tabletshare.StopPhoneRelay" android:exported="false" />
+        <receiver android:name="local.tabletshare.AutoLinkReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+            </intent-filter>
+        </receiver>
+        <service android:name="local.tabletshare.PeerLinkService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="connectedDevice"/>
+        <service android:name="local.tabletshare.DesktopConnectionService" android:exported="false" android:stopWithTask="false" android:foregroundServiceType="connectedDevice"/>
+        <activity android:name="local.tabletshare.PhoneAppShortcutActivity" android:exported="true" android:excludeFromRecents="true"/>
+    </application>
+</manifest>

@@ -1,0 +1,200 @@
+// TabletConnect contributors, 2026: adapted for the standalone public edition. See NOTICE.md.
+package local.tabletshare.lyra;
+
+import java.io.IOException;
+import java.util.Arrays;
+import javax.crypto.Cipher;
+import javax.crypto.spec.IvParameterSpec;
+import javax.crypto.spec.SecretKeySpec;
+
+/**
+ * Encrypted WFD transport subset. Interop reference: HyperClix wfd/handlers.rs
+ * and camera_ts.rs (MIT). The latter describes protected video, not proof that
+ * any given desktop source offers this format. Never try an unprotected stream.
+ * One video PID, one Annex B access unit per PES, private IV and CBC blocks.
+ */
+final class ProtectedAvc implements AutoCloseable {
+    interface Output {
+        void accessUnit(byte[] data) throws Exception;
+        void needIdr() throws Exception;
+    }
+
+    private final Output sink;
+    private final byte[] key;
+    private byte[] pending = new byte[65536];
+    private int size, expected, pid = -1, continuity = -1, sequence = -1;
+    private boolean closed;
+    private long ssrc = -1;
+    private static final int LIMIT = 4 * 1024 * 1024;
+    // An in-order stream goes straight into the PES assembler. Buffer only
+    // encrypted TS payloads that have jumped over a packet, per screen.
+    private static final int WINDOW=16;
+    static final long HOLD_NS=20_000_000L;
+    private final byte[][] ahead=new byte[WINDOW][];
+    private final long[] arrived=new long[WINDOW];
+    private int queued;
+
+    ProtectedAvc(byte[] material, Output sink) {
+        if (material.length < 32) throw new IllegalArgumentException();
+        this.key = Arrays.copyOf(material, 16);
+        this.sink = sink;
+    }
+
+    private static int word(byte[] b, int i) {
+        return (b[i] & 255) << 8 | (b[i+1] & 255);
+    }
+
+    private void reset() {
+        size = expected = 0;
+        continuity = -1;
+    }
+
+    private void loss() throws Exception {
+        reset();
+        sink.needIdr();
+    }
+
+    boolean packet(byte[] b,int length)throws Exception{
+        return packet(b,length,System.nanoTime());
+    }
+
+    boolean packet(byte[] b, int length,long now) throws Exception {
+        if (closed || length < 12 || length > 65507 || length > b.length || (b[0] & 192) != 128) return false;
+        int p = 12 + 4 * (b[0] & 15);
+        if ((b[0] & 16) != 0) {
+            if (p + 4 > length) return false;
+            p += 4 + 4 * word(b,p+2);
+        }
+        if ((b[0] & 32) != 0) {
+            int n = b[length-1] & 255;
+            if (n == 0) return false;
+            length -= n;
+        }
+        if (p >= length || (length-p)%188 != 0 || b[p] != 0x47) return false;
+        long stream = ((long)word(b,8) << 16) | word(b,10);
+        if (ssrc != -1 && stream != ssrc) return false;
+        ssrc = stream;
+        int seq = word(b,2);
+        if (sequence >= 0) {
+            int delta = (seq-sequence) & 65535;
+            if (delta == 0 || delta >= 32768) return false;
+            while(delta>WINDOW && queued>0){
+                drainAhead(now,true);
+                delta=(seq-sequence)&65535;
+            }
+            if(delta>WINDOW)loss();
+            else if(delta>1){
+                int slot=seq&(WINDOW-1);
+                if(ahead[slot]!=null)return false;
+                ahead[slot]=Arrays.copyOfRange(b,p,length);
+                arrived[slot]=now;
+                queued++;
+                return true;
+            }
+        }
+        sequence=seq;
+        for(;p<length;p+=188)transport(b,p);
+        drainAhead(now,false);
+        return true;
+    }
+
+    // Advance even if the delayed packet and all subsequent datagrams vanish.
+    // Deadlines are based on arrival time, not extended by repeated packets.
+    void expire(long now)throws Exception{drainAhead(now,false);}
+
+    private void drainAhead(long now,boolean force)throws Exception{
+        while(queued!=0){
+            int delta=1;
+            while(delta<=WINDOW && ahead[(sequence+delta)&(WINDOW-1)]==null)delta++;
+            if(delta>WINDOW)throw new IOException("视频排序状态不一致");
+            if(delta>1){
+                boolean expired=force;
+                for(int i=0;!expired&&i<WINDOW;i++)
+                    expired=ahead[i]!=null && now-arrived[i]>=HOLD_NS;
+                if(!expired)return;
+                loss();
+            }
+            force=false;
+            sequence=(sequence+delta)&65535;
+            int slot=sequence&(WINDOW-1);
+            byte[] payload=ahead[slot];
+            ahead[slot]=null;queued--;
+            try{
+                for(int i=0;i<payload.length;i+=188)transport(payload,i);
+            }finally{Arrays.fill(payload,(byte)0);}
+        }
+    }
+
+    private void transport(byte[] b, int p) throws Exception {
+        if (b[p] != 0x47) { loss(); return; }
+        int id = word(b,p+1) & 8191;
+        if (id == 0 || id == 8191 || (pid >= 0 && id != pid)) return;
+        int f = b[p+3] & 255, end = p+188;
+        if ((b[p+1]&128)!=0 || (f&192)!=0 || (f&48)==0) { loss(); return; }
+        if ((f&16)==0) return;
+        boolean start = (b[p+1]&64)!=0;
+        int i = p + 4;
+        if ((f&32)!=0) i += 1 + (b[i]&255);
+        if (i >= end) { loss(); return; }
+        int counter = f&15;
+        if (continuity >= 0) {
+            if (counter == continuity) return;
+            if (counter != ((continuity+1)&15)) loss();
+        }
+        if (start) {
+            if (size != 0) {
+                if (expected == 0) finish();
+                else loss();
+            }
+            if (end-i < 6 || b[i]!=0 || b[i+1]!=0 || b[i+2]!=1 || (b[i+3]&240)!=224) return;
+            pid = id;
+            int length = word(b,i+4);
+            expected = length == 0 ? 0 : length+6;
+        } else if (size == 0) return;
+        continuity = counter;
+        int n = end-i;
+        if (expected != 0) n = Math.min(n,expected-size);
+        if (size+n > LIMIT) throw new IOException("视频帧过大");
+        if (size+n > pending.length) pending = Arrays.copyOf(pending,pending.length*2);
+        System.arraycopy(b,i,pending,size,n);
+        size += n;
+        if (size == expected) finish();
+    }
+
+    private void finish() throws Exception {
+        int length = size;
+        size = expected = 0;
+        if (length < 9) { loss(); return; }
+        int end = 9 + (pending[8]&255);
+        int flags = pending[7]&255;
+        int iv = 9 + ((flags>>6)==3 ? 10 : (flags>>6)==2 ? 5 : 0);
+        if ((flags&32)!=0) iv += 6;
+        if ((flags&16)!=0) iv += 3;
+        if ((flags&8)!=0) iv++;
+        if ((flags&4)!=0) iv++;
+        if ((flags&2)!=0) iv+=2;
+        if (end > length || (flags&1)==0 || iv+17>end || (pending[iv]&128)==0)
+            throw new IOException("未收到支持的加密视频格式");
+        int blockBytes = (length-end)&~15;
+        if (blockBytes == 0) return;
+        Cipher cipher = Cipher.getInstance("AES/CBC/NoPadding");
+        cipher.init(Cipher.DECRYPT_MODE,new SecretKeySpec(key,"AES"),new IvParameterSpec(pending,iv+1,16));
+        byte[] clear = new byte[length-end];
+        try {
+            cipher.doFinal(pending,end,blockBytes,clear,0);
+            System.arraycopy(pending,end+blockBytes,clear,blockBytes,clear.length-blockBytes);
+            if (clear[0]!=0 || clear[1]!=0 || !(clear[2]==1 || (clear[2]==0 && clear[3]==1)))
+                throw new IOException("加密视频不是支持的 AVC 码流");
+            sink.accessUnit(clear);
+        } finally { Arrays.fill(clear,(byte)0); }
+    }
+
+    @Override public void close() {
+        closed = true;
+        Arrays.fill(key,(byte)0);
+        Arrays.fill(pending,(byte)0);
+        for(byte[] b:ahead)if(b!=null)Arrays.fill(b,(byte)0);
+        Arrays.fill(ahead,null);queued=0;
+        reset();
+    }
+}
