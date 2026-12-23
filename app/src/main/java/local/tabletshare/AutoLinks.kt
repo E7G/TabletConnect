@@ -17,7 +17,7 @@ internal object AutoLinks {
     private var revision by mutableIntStateOf(0)
     // Network-thread check. Do not trust a display name, IP or discovery ID alone.
     fun rememberedComputer(c:Context,id:String,type:Int,full:String):Boolean {
-        if(type!=4&&type!=21)return false
+        if(type!=4&&type!=14&&type!=21)return false
         return remembered(c,id,type,full)
     }
     private fun remembered(c:Context,id:String,type:Int,full:String):Boolean {

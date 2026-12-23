@@ -612,8 +612,18 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    catch(IOException|IllegalArgumentException expected){}
   }
   System.out.println("PASS: profile-only port extension, rejected mismatched session, duplicate and malformed fields");
-  try{SdkFileLane.inlineRequest(bytes(10,concat(ext,expanded)),FULL);throw new AssertionError("LAN extension");}
+  byte[] spkiExt=bytes(5,new byte[91]);
+  ok(Arrays.equals(packet,SdkFileLane.inlineRequest(bytes(10,concat(ext,expanded)),FULL)));
+  ok(Arrays.equals(packet,SdkFileLane.inlineRequest(bytes(10,concat(expanded,spkiExt)),FULL)));
+  ok(SdkFileLane.inlineRequest(bytes(10,new byte[0]),FULL)==null);
+  try{SdkFileLane.inlineRequest(bytes(10,concat(expanded,bytes(5,new byte[500]))),FULL);throw new AssertionError("oversize LAN extension");}
   catch(IOException expected){}
+  ok(ExpressInbox.sameBaseName("测试-视频.mp4","/Volumes/Share/嵌套目录/".repeat(20)+"测试-视频.mp4"));
+  ok(ExpressInbox.sameBaseName("caf\u00e9.txt","/tmp/cafe\u0301.txt"));
+  ok(!ExpressInbox.sameBaseName("a.txt","/tmp/b.txt"));
+  byte[] fixedFields=concat(new byte[]{9,1,2,3,4,5,6,7,8,21,1,2,3,4},
+      bytes(5,concat(text(1,"fixed.bin"),number(2,4),text(3,"fx1"))));
+  ok(ExpressInbox.manifest(fixedFields).size()==1);
   for(byte[] bad:new byte[][]{number(5,1),number(1,7),number(3,FULL+1),bytes(4,key),new byte[]{73,0}}){
    try{SdkFileLane.directRequest(channelFrame(2,concat(expanded,ext,bad)),FULL);throw new AssertionError("bad extension");}
    catch(IOException|IllegalArgumentException expected){}
@@ -753,6 +763,38 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    phone.clear();center.server.close();center.link.close();center.udp.close();Files.delete(center.folder.toPath());
   }
   }
+  LanInboxCheck mac=new LanInboxCheck(parent);
+  LyraAccountAuth macAuth=new LyraAccountAuth(InboxCheck.id(pc,pad));
+  try{
+   String macService="com.xiaomi.hyperConnect:miLyraShareTransfer";
+   mac.handle(logicalRequest(macService,16,macAuth.accountFeature(),FULL));
+   ok(logicalMessage(mac.nextReply()).type==5);
+   mac.handle(authFrame(macAuth.start(),128,FULL));
+   macAuth.accept(logicalMessage(mac.nextReply()).authData);
+   mac.handle(authFrame(macAuth.nextHandshake(),128,FULL));
+   macAuth.accept(logicalMessage(mac.nextReply()).authData);
+   ok(macAuth.ready());
+   new SecureRandom().nextBytes(mac.mediaKey);
+   byte[] spki=bytes(5,new byte[91]);
+   byte[] inlineRaw=concat(number(1,469),number(2,1),number(3,FULL),bytes(4,mac.mediaKey),spki);
+   byte[] user=concat(number(1,2),text(2,"com.xiaomi.hyperConnect"),bytes(10,inlineRaw));
+   mac.handle(encryptedRequest(macAuth,128,user,macService,FULL));
+   mac.accepted(macAuth);
+   byte[] firstReply=receivedPayload(mac.nextReply(),macAuth);
+   mac.handle(responseAck(macAuth,128,FULL));
+   byte[] compactRetry=channelFrame(2,concat(number(1,469),bytes(4,mac.mediaKey),spki));
+   mac.handle(sdkReply(macAuth,128,compactRetry));
+   ok(Arrays.equals(firstReply,receivedPayload(mac.nextReply(),macAuth))&&mac.replies.isEmpty());
+   byte[] badKey=mac.mediaKey.clone();badKey[0]^=1;
+   byte[] conflict=channelFrame(2,concat(number(1,469),bytes(4,badKey),spki));
+   mac.handle(sdkReply(macAuth,128,conflict));
+   ok(mac.replies.isEmpty()&&mac.server.usingSocket());
+   mac.handle(sdkReply(macAuth,128,conflict));
+   ok(!mac.server.usingSocket());
+   System.out.println("PASS: macOS hyperConnect LAN inline SPKI extension, post-ACK compact port resend and conflict drop");
+  }finally{
+   macAuth.clear();mac.server.close();mac.link.close();mac.udp.close();Files.delete(mac.folder.toPath());
+  }
   ok(parent.ready());
   System.out.println("PASS: authenticated profile QuickConnect with extension on UDP/KCP, reciprocal battery, socket revoked");
   try(SdkFileLane sdk=new SdkFileLane()){
@@ -780,7 +822,9 @@ final class LanInboxCheck implements ExpressInbox.Gate {
     test.tablet=variant>=8;
     if(test.tablet)ok(InboundShare.supports(test,SERVICE)&&
        !InboundShare.supports(test,"pcmanager:miLyraShareTransfer")&&
+       !InboundShare.supports(test,"com.xiaomi.hyperConnect:miLyraShareTransfer")&&
        !InboundShare.supports(test,SynergyProtocol.SERVICE));
+    else if(!test.mobile)ok(InboundShare.supports(test,"com.xiaomi.hyperConnect:miLyraShareTransfer"));
     test.scenario=variant<2||variant==6||test.tablet?Finish.NORMAL:
         variant==7?Finish.LOST_THEN_CANCEL:Finish.values()[variant-1];
     LyraAccountAuth c=new LyraAccountAuth(InboxCheck.id(pc,pad));

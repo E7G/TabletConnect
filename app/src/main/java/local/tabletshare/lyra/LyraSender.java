@@ -64,12 +64,12 @@ public final class LyraSender implements AutoCloseable {
   sendInternal(target,sources,null);
  }
  public void sendVerified(LanDiscovery.Target target,List<FileTransfer.Source> sources,local.tabletshare.account.PairingIdentity identity)throws Exception{
-  if(target.type==4 || target.type==21){sendComputer(target,sources,identity);return;}
+  if(target.type==4 || target.type==14 || target.type==21){sendComputer(target,sources,identity);return;}
   if(target.type!=1 && target.type!=2)throw new IOException("不支持的设备");
   sendInternal(target,sources,Objects.requireNonNull(identity));
  }
- public void sendComputer(LanDiscovery.Target target,List<FileTransfer.Source> sources,local.tabletshare.account.PairingIdentity identity)throws Exception{
-  if(target.type!=4 && target.type!=21)throw new IOException("电脑类型错误");
+  public void sendComputer(LanDiscovery.Target target,List<FileTransfer.Source> sources,local.tabletshare.account.PairingIdentity identity)throws Exception{
+  if(target.type!=4 && target.type!=14 && target.type!=21)throw new IOException("电脑类型错误");
   sendInternal(target,sources,Objects.requireNonNull(identity));
  }
  private void sendInternal(LanDiscovery.Target target,List<FileTransfer.Source> sources,local.tabletshare.account.PairingIdentity identity)throws Exception{
@@ -84,7 +84,7 @@ public final class LyraSender implements AutoCloseable {
     totalBytes=total;note("待发送 "+sources.size()+" 个文件，共 "+total+" 字节；正在连接 "+target.name);
     peerAddress=target.address;
     sourceFiles=new ArrayList<>(sources);taskId=task;
-    boolean pc=target.type==4||target.type==21;
+    boolean pc=target.type==4||target.type==14||target.type==21;
     pcStep="准备文件清单";
     fileInvitation=LyraExpress.invitation(sourceFiles,identity==null?"互联服务":localName,task,
        localPackage,identity!=null,pc);
@@ -178,7 +178,7 @@ public final class LyraSender implements AutoCloseable {
  private final LyraExpress.PcReplies replies=new LyraExpress.PcReplies();
  private boolean probe,checked;
  public void checkComputer(LanDiscovery.Target target,local.tabletshare.account.PairingIdentity identity)throws Exception {
-  if(target.type!=4 && target.type!=21)throw new IOException("电脑类型错误");
+  if(target.type!=4 && target.type!=14 && target.type!=21)throw new IOException("电脑类型错误");
   probe=true;try{runComputer(target,identity);}finally{close();}
  }
  private void runComputer(LanDiscovery.Target target,local.tabletshare.account.PairingIdentity identity)throws Exception{
@@ -226,7 +226,7 @@ public final class LyraSender implements AutoCloseable {
     }
    }
   };
-  String business=(target.type==1||target.type==2)?"com.miui.mishare.connectivity:miLyraShareTransfer":"pcmanager:miLyraShareTransfer";
+  String business=(target.type==1||target.type==2)?"com.miui.mishare.connectivity:miLyraShareTransfer":(target.type==14?"com.xiaomi.hyperConnect:miLyraShareTransfer":"pcmanager:miLyraShareTransfer");
   computer=new LyraChannel(business,LyraExpress.profile(channelUserInfo),listener,
     new LyraAccountAuth(identity),identity.discoveryId,localName);
   check();

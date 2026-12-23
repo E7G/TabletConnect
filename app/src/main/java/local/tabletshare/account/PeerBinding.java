@@ -10,7 +10,7 @@ public final class PeerBinding {
     private PeerBinding() {}
     public static String verify(String subject, String uid, int type, String selected)
             throws GeneralSecurityException {
-        if (type != 1 && type != 2 && type != 4 && type != 21) throw new GeneralSecurityException("不支持的对端类型");
+        if (type != 1 && type != 2 && type != 4 && type != 14 && type != 21) throw new GeneralSecurityException("不支持的对端类型");
         String[] fields = subject.split("\\.", -1);
         if (fields.length != 4 || !"CN=lyra".equals(fields[0]) ||
                 !Integer.toString(type).equals(fields[3]) || !fields[2].matches("[a-zA-Z0-9_-]{43}"))

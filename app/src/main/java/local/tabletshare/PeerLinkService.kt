@@ -46,7 +46,7 @@ internal object PeerLinks {
         routes.remove(target.id)?.revoke()
         bindings[target.id] = target to fullId
         when(target.type) {
-            4,21 -> routes[target.id]=PcSendRoute(target.type,target.id,fullId)
+            4,14,21 -> routes[target.id]=PcSendRoute(target.type,target.id,fullId)
             1,2 -> routes[target.id]=PcSendRoute.forHandheld(target.type,target.id,fullId)
         }
     }
@@ -61,7 +61,7 @@ internal object PeerLinks {
         }
     }
     fun route(target:LanDiscovery.Target):PcSendRoute? =
-        if(target.type==4 || target.type==21) shareRoute(target) else null
+        if(target.type==4 || target.type==14 || target.type==21) shareRoute(target) else null
     // Only the clipboard and its opt-in file hints extend to tablets.
     fun clipboardRoute(target:LanDiscovery.Target):PcSendRoute? =
         if (target.type==2) shareRoute(target) else route(target)
@@ -147,6 +147,14 @@ internal object PeerLinks {
         requests.keys.toList().forEach(::dismissRequest)
         states.clear()
         c.stopService(Intent(c,PeerLinkService::class.java))
+    }
+    private val stateVersionLock = Any()
+    fun nextStateVersion(c: Context): Long = synchronized(stateVersionLock) {
+        val prefs = c.getSharedPreferences("lyra_state_version", Context.MODE_PRIVATE)
+        val saved = prefs.getLong("version", 0L)
+        val next = LyraNetworking.nextStateVersion(saved)
+        prefs.edit().putLong("version", next).apply()
+        next
     }
     fun stopping(i: Intent?) = i?.action == STOP && i.getStringExtra("id")!=null
 }
@@ -410,7 +418,7 @@ class PeerLinkService : Service() {
                     val credential = CredentialStore(applicationContext).load() ?: throw GeneralSecurityException()
                     val own = PairingIdentity(applicationContext,credential,id,target.type)
                     s.pin?.let { own.requireFullId(it) }
-                    val pc=target.type==4||target.type==21
+                    val pc=target.type==4||target.type==14||target.type==21
                     // This peer is authenticated before opened(). Only phone
                     // sessions support the local CAST handoff/desktop sink.
                     val phoneRelay=target.type==1 && mediaAvailable(applicationContext)
@@ -585,7 +593,6 @@ class PeerLinkService : Service() {
                         private var published = false
                         private var keysPublished = false
                         private var handheldFast=false
-                        private var version = 0L
                         private var announced: ByteArray? = null
                         private fun continuousText() = (pc || target.type==2) && s.synced.get() &&
                             PcTextSync.live(id,s.link.get()) && power.isInteractive && !lock.isDeviceLocked &&
@@ -601,7 +608,8 @@ class PeerLinkService : Service() {
                             val fast=(pc||on)&&wifiCapabilities()!=0
                             val centerOn=centerGate.active()
                             val outgoing = LyraNetworking.announce(own.installationId,
-                                credential.userId,name,Build.MODEL,own,phoneRelay,on,++version,clipEnabled,pc,
+                                credential.userId,name,Build.MODEL,own,phoneRelay,on,
+                                PeerLinks.nextStateVersion(this@PeerLinkService),clipEnabled,pc,
                                 if(s.synced.get() && (on||keys)) s.link.get()?.lanEndpoint() else null,keys,fast,centerOn)
                             val nextFast=handheld&&fast
                             s.link.get()!!.send(outgoing)

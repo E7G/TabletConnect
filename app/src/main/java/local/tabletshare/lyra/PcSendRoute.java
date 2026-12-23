@@ -27,7 +27,7 @@ public final class PcSendRoute {
         return new PcSendRoute(type,id,full,true);
     }
     private PcSendRoute(int type,String id,String full,boolean mobile) {
-        if ((mobile ? (type!=1 && type!=2) : (type!=4 && type!=21)) || id==null || full==null ||
+        if ((mobile ? (type!=1 && type!=2) : (type!=4 && type!=14 && type!=21)) || id==null || full==null ||
             !id.matches("[0-9A-F]{8}") || !full.matches("[0-9A-F]{64}") || !full.startsWith(id))
             throw new IllegalArgumentException("Invalid computer binding");
         this.type=type;

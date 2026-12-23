@@ -47,7 +47,7 @@ internal class ShareTargets {
                         .setCategories(setOf("io.github.e7g.tabletconnect.SHARE_VERIFIED"))
                         .setIcon(Icon.createWithResource(context,when(peer.type){
                             2->R.drawable.share_pad
-                            4,21->R.drawable.share_pc
+                            4,14,21->R.drawable.share_pc
                             else->R.drawable.share_phone
                         }))
                         // This ROM also excludes launcher-hidden shortcuts from

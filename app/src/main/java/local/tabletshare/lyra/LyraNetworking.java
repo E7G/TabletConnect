@@ -49,7 +49,7 @@ public final class LyraNetworking {
    if(!(f.get(1) instanceof byte[])||!(f.get(2) instanceof byte[]))continue;
    String service=new String((byte[])f.get(1),StandardCharsets.US_ASCII);
    String app=new String((byte[])f.get(2),StandardCharsets.US_ASCII);
-   if(!"pcmanager".equals(app))continue;
+   if(!"pcmanager".equals(app)&&!"com.xiaomi.hyperConnect".equals(app)&&!"com.milink.service".equals(app))continue;
    switch(service){
     case "universalClipboard":found.add("剪贴板");break;
     case "miLyraShare":case "miLyraShareTransfer":found.add("互传");break;
@@ -62,7 +62,7 @@ public final class LyraNetworking {
  /** Call for an authenticated PC's sync request or successful response. This
   * lists announcements only, never turns on sharing or authorizes input. */
  public static String computerServices(byte[] payload,int type,String fullId,String uid)throws Exception{
-  if((type!=4&&type!=21)||payload.length<2||payload[0]!=0)return "";
+  if((type!=4&&type!=14&&type!=21)||payload.length<2||payload[0]!=0)return "";
   Map<Integer,Object> f=fields(Arrays.copyOfRange(payload,1,payload.length));
   boolean ack=Long.valueOf(2).equals(f.get(1));
   if(!ack&&!Long.valueOf(1).equals(f.get(1)))return "";
@@ -88,8 +88,15 @@ public final class LyraNetworking {
  public static byte[] announce(String installationId,String userId,String name,String model,LyraAccountAuth.Identity identity)throws Exception{
   return announce(installationId,userId,name,model,identity,true);
  }
+ private static final java.util.concurrent.atomic.AtomicLong STATE_VERSION =
+  new java.util.concurrent.atomic.AtomicLong(Math.max(1000L, (System.currentTimeMillis() / 1000L) - 1_750_000_000L));
+ public static long nextStateVersion(long minFloor) {
+  long timeFloor = Math.min(2_000_000_000L, Math.max(1000L, (System.currentTimeMillis() / 1000L) - 1_750_000_000L));
+  long floor = Math.max(minFloor, timeFloor);
+  return STATE_VERSION.updateAndGet(cur -> Math.min(2_147_483_640L, Math.max(cur, floor) + 1L));
+ }
  public static byte[] announce(String installationId,String userId,String name,String model,LyraAccountAuth.Identity identity,boolean castEnabled)throws Exception{
-  return announce(installationId,userId,name,model,identity,castEnabled,false,1);
+  return announce(installationId,userId,name,model,identity,castEnabled,false,nextStateVersion(0L));
  }
  // The device center is independent of the receive page and of video.
  // Base v1 presence only: no extra capability bits for unsupported actions.
@@ -193,11 +200,16 @@ public final class LyraNetworking {
  }
  // Only advertise MiShare presence while receiving files.
  static byte[] shareServices(boolean receiving) {return shareServices(receiving,false);}
- static byte[] shareServices(boolean receiving,boolean pc) {
+ static byte[] shareServices(boolean receiving,boolean pc) {return shareServices(receiving,SHARE_TAG,pc);}
+ static byte[] shareServices(boolean receiving,int tag,boolean pc) {
   if(!receiving)return new byte[0];
-  return concat(bytes(14,concat(text(1,"miLyraShare"),text(2,"com.miui.mishare.connectivity"),number(4,1))),
-                bytes(14,concat(text(1,"miLyraShare"),text(2,"pcmanager"),number(4,1))),
-                pc?bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"pcmanager"),number(4,1))):new byte[0]);
+  byte[] flags=new byte[]{0,0,(byte)(tag>>>8),(byte)tag,30,0x40,0,1,3};
+  return concat(bytes(14,concat(text(1,"miLyraShare"),text(2,"com.miui.mishare.connectivity"),bytes(3,flags),number(4,1))),
+                bytes(14,concat(text(1,"miLyraShare"),text(2,"pcmanager"),bytes(3,flags),number(4,1))),
+                bytes(14,concat(text(1,"miLyraShare"),text(2,"com.xiaomi.hyperConnect"),bytes(3,flags),number(4,1))),
+                pc?concat(bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"com.miui.mishare.connectivity"),number(4,1))),
+                          bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"pcmanager"),number(4,1))),
+                          bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"com.xiaomi.hyperConnect"),number(4,1)))):new byte[0]);
  }
  public static byte[] announce(String installationId,String userId,String name,String model,
          LyraAccountAuth.Identity identity,boolean castEnabled,boolean receiving,long version)throws Exception{
@@ -255,7 +267,8 @@ public final class LyraNetworking {
   byte[] group=concat(number(1,1),bytes(3,feature));
   byte[] dev=concat(text(1,name),number(2,2),text(3,hex(did)),text(4,hex(uid)),number(8,version),
    number(10,1),centerStatus(castEnabled&&!pc),centerService(center),pc?shareServices(receiving,true):tabletShare(receiving,SHARE_TAG),clipboardService(clipboard),synergyService(pc&&synergy),
-   pc&&clipboard?bytes(14,concat(text(1,"universalClipboard"),text(2,"pcmanager"),bytes(3,new byte[]{1}),number(4,1))):new byte[0],
+   pc&&clipboard?concat(bytes(14,concat(text(1,"universalClipboard"),text(2,"pcmanager"),bytes(3,new byte[]{1}),number(4,1))),
+                        bytes(14,concat(text(1,"universalClipboard"),text(2,"com.xiaomi.hyperConnect"),bytes(3,new byte[]{1}),number(4,1)))):new byte[0],
    bytes(15,group),number(16,1),text(20,model),number(21,direct&&(pc||receiving)?416:384),text(23,hex(Arrays.copyOf(did,4))),text(24,model),(pc||receiving)?route(local):new byte[0]);
   Arrays.fill(uid,(byte)0);
   return concat(new byte[]{0},number(1,1),number(3,1),bytes(5,concat(number(1,1),bytes(2,dev))));

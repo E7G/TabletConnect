@@ -6,7 +6,7 @@ public final class ReconnectPolicy {
     private ReconnectPolicy() {}
     public static boolean valid(String id, String binding) {
         return id != null && id.matches("[0-9A-F]{8}") && binding != null &&
-            binding.matches("(1|2|4|21):" + id + "[0-9A-F]{56}");
+            binding.matches("(1|2|4|14|21):" + id + "[0-9A-F]{56}");
     }
     public static boolean paused(String id, String binding, String pause) {
         return valid(id,binding) && binding.equals(pause);

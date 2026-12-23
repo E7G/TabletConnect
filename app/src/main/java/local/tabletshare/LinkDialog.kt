@@ -60,7 +60,7 @@ import local.tabletshare.lyra.LanDiscovery
                     }){Text("暂停连接")}
                 }
             }
-            if (linked && state.target.type in listOf(4,21)) {
+            if (linked && state.target.type in listOf(4,14,21)) {
                 key(state.target) {
                     val incoming=PeerLinks.request(state.target)
                     var tab by remember{mutableIntStateOf(if(incoming!=null||GlobalKeyboard.current?.peer===state.target)2 else 0)}
