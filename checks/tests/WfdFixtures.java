@@ -18,6 +18,15 @@ final class WfdFixtures {
         pes.putInt(0x1e0).putShort((short)(bounded?avc.length+20:0))
             .put(new byte[]{(byte)128,1,17,(byte)128}).put(iv)
             .put(c.doFinal(avc,0,n)).put(avc,n,avc.length-n).flip();
+        return split(pes,start);
+    }
+    static List<byte[]> pcPackets(byte[] avc,int start){
+        ByteBuffer pes=ByteBuffer.allocate(9+avc.length);
+        pes.putInt(0x1e0).putShort((short)(avc.length+3))
+            .put(new byte[]{(byte)128,0,0}).put(avc).flip();
+        return split(pes,start);
+    }
+    private static List<byte[]> split(ByteBuffer pes,int start){
         List<byte[]> result=new ArrayList<>();
         while(pes.hasRemaining()){
             int len=Math.min(184,pes.remaining()), seq=start+result.size();

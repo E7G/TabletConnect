@@ -19,13 +19,20 @@ final class WfdReceiver implements Runnable, AutoCloseable {
     private final InetAddress local,peer;
     private final int port;
     private final byte[] key;
+    private final boolean pcDirect;
     private final Events events;
     private final SurfaceAvc decoder;
     private final Socket control=new Socket();
-    private static final class Output {
+    static final class Output {
         final Surface surface;
         final Runnable rendered;
-        Output(Surface surface,Runnable rendered){this.surface=surface;this.rendered=rendered;}
+        final int width,height;
+        private Output(Surface surface,Runnable rendered){
+            this.surface=surface;this.rendered=rendered;width=height=0;
+        }
+        Output(int w,int h,Runnable rendered){
+            surface=null;this.rendered=rendered;width=w;height=h;
+        }
     }
     private final AtomicReference<Output> pending=new AtomicReference<>();
     private final Thread worker=new Thread(this,"TabletConnect-WFD");
@@ -34,20 +41,32 @@ final class WfdReceiver implements Runnable, AutoCloseable {
 
     WfdReceiver(InetAddress local,InetAddress peer,int port,int w,int h,byte[] material,
                 Surface surface,Events events)throws IOException{
+        this(local,peer,port,w,h,material,surface,events,false);
+    }
+    private WfdReceiver(InetAddress local,InetAddress peer,int port,int w,int h,byte[] material,
+                Surface surface,Events events,boolean pcDirect)throws IOException{
+        this.pcDirect=pcDirect;
         if (!(local instanceof Inet4Address) || !(peer instanceof Inet4Address) ||
                 !local.isSiteLocalAddress() || !peer.isSiteLocalAddress() || peer.equals(local) ||
                 port<1024 || port>65535 || w<1 || h<1 || w>4096 || h>4096 ||
-                (long)w*h>4096L*2160 || material.length<32)
+                (long)w*h>4096L*2160 || (pcDirect?material!=null:material==null||material.length<32))
             throw new IOException("需要已验证的局域网视频连接");
         this.local=local;
         this.peer=peer;
         this.port=port;
         this.events=events;
-        this.key=Arrays.copyOf(material,32);
+        this.key=pcDirect?new byte[0]:Arrays.copyOf(material,32);
         decoder=new SurfaceAvc(surface,w,h,()->{if(!closed){mark("RENDERED");events.firstFrame();}});
     }
 
+    static WfdReceiver display(InetAddress local,InetAddress verifiedPeer,int port,int w,int h,
+                               Surface surface,Events events)throws IOException{
+        return new WfdReceiver(local,verifiedPeer,port,w,h,null,surface,events,true);
+    }
     void start(){worker.start();}
+    void pcFormat(int w,int h,Runnable rendered){
+        if(!closed&&pcDirect)pending.set(new Output(w,h,rendered));
+    }
     void surface(Surface next){surface(next,null);}
     void surface(Surface next,Runnable rendered){
         if(!closed && next!=null && next.isValid())pending.set(new Output(next,rendered));
@@ -76,9 +95,9 @@ final class WfdReceiver implements Runnable, AutoCloseable {
             control.bind(new InetSocketAddress(local,0));
             control.connect(new InetSocketAddress(peer,port),6000);
             bindPair();
-            pump(control,rtp,key,decoder,pending,()->{if(!closed)events.connected();});
+            pump(control,rtp,key,decoder,pending,()->{if(!closed)events.connected();},pcDirect);
         }catch(SocketTimeoutException e){ if(!closed)mark("TIMEOUT");status="未收到可用视频，请重新连接"; }
-        catch(SocketException e){ if(!closed)mark("SOCKET");status="局域网视频连接中断"; }
+        catch(SocketException e){ if(!closed)mark("SOCKET");status=pcDirect?"电脑视频连接中断":"局域网视频连接中断"; }
         catch(IOException e){ if(!closed)mark("FORMAT");status="视频协商或加密格式不兼容，未显示画面"; }
         catch(Exception e){ if(!closed)mark("CODEC");status="系统视频解码失败"; }
         finally{
@@ -92,21 +111,26 @@ final class WfdReceiver implements Runnable, AutoCloseable {
     // the same peer. The owner retains route checks and socket lifetimes.
     static void pump(Socket control,DatagramSocket rtp,byte[] key,SurfaceAvc decoder,
                      AtomicReference<Output> pending,Runnable connected)throws Exception{
+        pump(control,rtp,key,decoder,pending,connected,false);
+    }
+    static void pump(Socket control,DatagramSocket rtp,byte[] key,SurfaceAvc decoder,
+                     AtomicReference<Output> pending,Runnable connected,boolean pcDirect)throws Exception{
         control.setSoTimeout(4);
         control.setTcpNoDelay(true);
         rtp.setSoTimeout(3);
         InetAddress peer=control.getInetAddress();
-        WfdControl rtsp=new WfdControl(peer.getHostAddress(),control.getPort(),rtp.getLocalPort(),control.getOutputStream());
+        WfdControl rtsp=new WfdControl(peer.getHostAddress(),control.getPort(),rtp.getLocalPort(),control.getOutputStream(),pcDirect);
         mark("TCP_READY");
         rtsp.trace(stage->mark(stage.name()));
-        try(ProtectedAvc mux=new ProtectedAvc(key,new ProtectedAvc.Output(){
+        ProtectedAvc.Output output=new ProtectedAvc.Output(){
             private boolean seen;
             public void accessUnit(byte[] clear)throws Exception{
                 if(!seen){seen=true;mark("AVC_UNIT");}
                 decoder.decode(clear);
             }
             public void needIdr(){decoder.loss();}
-        })){
+        };
+        try(ProtectedAvc mux=pcDirect?ProtectedAvc.pcDirect(output):new ProtectedAvc(key,output)){
             Arrays.fill(key,(byte)0);
             receive(control,rtp,peer,rtsp,mux,decoder,pending,connected);
         }
@@ -137,7 +161,15 @@ final class WfdReceiver implements Runnable, AutoCloseable {
                 connected.run();
             }
             Output next=pending.getAndSet(null);
-            if(next!=null)decoder.surface(next.surface,next.rendered);
+            if(next!=null){
+                if(next.surface!=null)decoder.surface(next.surface,next.rendered);
+                else{
+                    mux.pcFormatChanged();
+                    decoder.reconfigure(next.width,next.height,next.rendered);
+                    rtsp.idr();
+                    mark("DISPLAY_RECONFIGURED");
+                }
+            }
             for(int i=0;i<64&&!rtp.isClosed();i++){
                 packet.setLength(datagram.length);
                 try{rtp.receive(packet);}catch(SocketTimeoutException tick){break;}

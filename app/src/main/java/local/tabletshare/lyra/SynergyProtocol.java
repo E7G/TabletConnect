@@ -43,7 +43,10 @@ public final class SynergyProtocol {
   default void entered(float x,float y){}
   void ended();
  }
- public interface SystemPad extends Pad {
+ public interface DirectGate extends Gate {
+  DirectUpgrade.Join direct();
+ }
+ public interface SystemPad extends Pad, DirectGate {
   default boolean preferLan(){return false;}
   default void lanReady(){throw new IllegalStateException();}
   default LyraChannel.InputWait inputWait(){return null;}
@@ -156,12 +159,21 @@ public final class SynergyProtocol {
   private boolean stopped,shared,warned;
   private final Map<Integer,PadHid> layouts=new LinkedHashMap<>();
   private final LyraDesktopProtocol.Decoder decoder=new LyraDesktopProtocol.Decoder();
+  private PcProjection display;
   public Stream(Gate gate,Sender sender){this.gate=gate;this.sender=sender;}
+  void attachDisplay(java.net.InetAddress local,java.net.InetAddress peer){
+   display=new PcProjection((PcProjection.Display)gate,local,peer,sender);
+  }
   public synchronized void receive(byte[] packet)throws Exception{
    if(stopped||!gate.active())return;
    decoder.accept(packet,(kind,body)->{
     try{
      if(stopped||!gate.active())return;
+     if(gate instanceof PcProjection.Display){
+      if(kind==53&&display!=null)display.message(body);
+      else if(kind==44)gate.observed(kind,false);
+      return;
+     }
      if(gate instanceof Pad && kind==44){control((Pad)gate,body);return;}
      if(gate instanceof Pad && kind==36){
       if(shared&&!atPC&&!devices.isEmpty()&&(!(gate instanceof SystemPad)||edge.inside))report(navigation,body);

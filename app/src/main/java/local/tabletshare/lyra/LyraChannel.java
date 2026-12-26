@@ -172,6 +172,9 @@ public final class LyraChannel implements AutoCloseable {
      if(inbound!=null||centerIn!=null){
       if(inbound!=null)inbound.poll(listener.receiver());
       int timeout=inputWait!=null?1:inbound!=null&&inbound.usingSocket()?8:80;
+      if(timeout==80&&centerIn!=null){
+       for(InboundShare c:centerIn)if(c.warmingProfile()){timeout=16;break;}
+      }
       if(active.getSoTimeout()!=timeout)active.setSoTimeout(timeout);
      }
     }
@@ -230,6 +233,9 @@ public final class LyraChannel implements AutoCloseable {
   if(!verifiedTransport()||finishNetwork)throw new IllegalStateException("设备已断开");
   CenterChannel gate=listener.center();
   return gate==null?null:gate.submit(method);
+ }
+ public boolean profileDrained(){
+  return CenterChannel.SERVICE.equals(service)&&opened&&child!=null&&outgoing.isEmpty()&&!child.queued();
  }
  public void runCenter(LyraChannel parent,java.util.function.BooleanSupplier grant)throws Exception{
   runCenter(parent,grant,false);
@@ -387,19 +393,30 @@ public final class LyraChannel implements AutoCloseable {
   byte[] replyBound(byte[] request,long child,SdkFileLane.DirectBinding binding)throws IOException{
    return codec.acceptBoundRequest(request,child,lane.socket.getLocalPort(),binding);
   }
-  boolean ready(){return readyAt!=0&&now()>=readyAt&&lane.pending.isEmpty();}
+  private String phase="PROFILE_WAIT_ASSOCIATION";
+  String failureStage(){return phase;}
+  boolean ready(){
+   if(readyAt==0||!lane.pending.isEmpty())return false;
+   // Do not delay an already authenticated PC command behind the 400 ms
+   // file-setup grace period. No change to file or HID readiness.
+   return now()>=readyAt||guardedProfile()&&!messages.isEmpty();
+  }
   boolean drained(){return lane.pending.isEmpty();}
   byte[] take(){return messages.poll();}
   void send(byte[] data)throws Exception{lane.sendFrame(codec.encode(data));}
   private void receive(byte[] packet)throws Exception{
    if(readyAt==0){
+    phase="PROFILE_ASSOCIATION_FAILED";
     lane.sendFrame(codec.acceptAssociation(packet));
+    if(guardedProfile())android.util.Log.i("TabletCenter","INBOUND_ASSOCIATED");
     readyAt=now()+400;
    }else{
+    phase="PROFILE_DECODE_FAILED";
     byte[] data=codec.decode(packet);
     if(data==null)return;
     if(data.length>60000||messages.size()>=16)throw new IOException("互传控制消息超限");
     messages.add(data);
+    phase="PROFILE_QUEUE_FAILED";
    }
   }
   void pump()throws Exception{
@@ -419,15 +436,23 @@ public final class LyraChannel implements AutoCloseable {
          size<18||size>256||size>len-24||!codec.validAssociation(Arrays.copyOfRange(bytes,24,24+size)))continue;
      lane.socket.connect(packet.getAddress(),packet.getPort());
     }
+    phase="PROFILE_TRANSPORT_FAILED";
     lane.input(bytes,len);
+    phase="PROFILE_SOCKET_FAILED";
     // Do not queue an entire burst before delivering the first HID update.
     if(inputWait!=null&&!messages.isEmpty())break;
    }
    // After slow storage / scheduling, consume ACKs already queued in the kernel
    // before deciding a segment was lost. The read budget bounds retry delay.
+   phase="PROFILE_RETRY_FAILED";
    if(!lane.socket.isClosed())lane.retry(now());
+   phase="PROFILE_DISPATCH_FAILED";
   }
-  @Override public void close(){lane.socket.close();codec.close();messages.clear();}
+  @Override public void close(){
+   lane.socket.close();codec.close();
+   for(byte[] data:messages)Arrays.fill(data,(byte)0);
+   messages.clear();
+  }
  }
  interface Sink {void receive(byte[] packet)throws Exception;}
  final class Secondary implements InboundShare.Physical {

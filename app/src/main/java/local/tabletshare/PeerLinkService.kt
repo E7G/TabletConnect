@@ -489,6 +489,7 @@ class PeerLinkService : Service() {
                         // Level and cable must come from a single battery broadcast.
                         override fun powerState()=battery?.let{CenterChannel.packPower(it.percent,it.plugged)}?:-1
                         override fun queryBattery()=handheld
+                        override fun phonePeer()=target.type==1
                         override fun desktop()=pc
                         override fun observed(percent:Int,plug:Int){
                             scope.launch {
@@ -509,52 +510,49 @@ class PeerLinkService : Service() {
                         // binding before accepting a child and every command.
                         override fun center()=if(s.synced.get()&&!s.revoked)centerGate else null
                         private var centerPublished=false
-                        private var centerScheduled=false
-                        private var lastCenterAttempt=0L
+                        // The sender's device center may have one channel per
+                        // peer type. Never dial for a passive background update.
+                        private val probe=CenterChannel.Probe()
                         private fun ensurePower(){
-                            if(target.type!=1||centerScheduled||mobilePresence?.centerAvailable()!=true||
-                                !centerGate.active())return
-                            val now=SystemClock.elapsedRealtime()
-                            // Do not continuously evict Pad5's native profile.
-                            // One background probe is enough; manual refresh is
-                            // still a separate explicit one-shot request.
-                            if(now-lastCenterAttempt<900000L)return
+                            if(target.type!=1)return
+                            val service=mobilePresence?:return
                             val parent=s.link.get()?:return
-                            val full=own.verifiedPeer()
-                            val service=mobilePresence
-                            lastCenterAttempt=now
-                            centerScheduled=true
-                            android.util.Log.i("TabletCenter","PHONE_SERVICE_MATCH")
+                            val seen=CenterPanelState.visible(target)
+                            if(!probe.schedule(SystemClock.elapsedRealtime(),seen,
+                                    seen&&service.centerAvailable()&&centerGate.active()&&!centerGate.hasInbound()))return
                             scope.launch {
-                                if(sessions[id]!==s||s.revoked||s.centerWorker!=null)return@launch
-                                s.centerWorker=launch worker@{
+                                if(sessions[id]!==s||s.revoked||s.centerWorker?.isActive==true){
+                                    probe.finished();return@launch
+                                }
+                                val worker=launch(start=CoroutineStart.LAZY) worker@{
                                     fun current()=service.centerAvailable()&&TextSync.channels[id]===parent&&centerGate.active()
-                                    // Avoid competing with initial device synchronization. No reconnect
-                                    // loop and no replay of a pending locate command on a fresh child.
                                     delay(1500)
-                                    if(!current()||centerGate.hasInbound())return@worker
+                                    if(!current()||!CenterPanelState.visible(target)||centerGate.hasInbound()||
+                                        CenterPanelState.recent(target)||CenterPanelState.manualBusy(target)||
+                                        CenterPanelState.refusal(target)!=null)return@worker
                                     val client=CenterDuplex(centerGate,::current)
-                                    CenterPanelState.clients[target.id]=client
+                                    CenterPanelState.clients[target]=client
                                     try{
-                                        client.run(applicationContext,target,full,parent)
+                                        client.run(applicationContext,target,own.verifiedPeer(),parent)
                                     }catch(e:CancellationException){throw e}
                                     catch(e:LyraChannel.ProfileDeclinedException){
-                                        // Refusal is not transport loss. Do not automatically
-                                        // retry, change bearer or drop the synchronized parent.
                                         if(sessions[id]===s&&current())CenterPanelState.declined(target,e.status)
-                                    }
-                                    catch(e:Exception){android.util.Log.i("TabletCenter",when(e){
-                                        is LyraChannel.PeerClosedException -> "PHONE_PEER_CLOSED"
-                                        is java.net.SocketTimeoutException -> "PHONE_CHANNEL_TIMEOUT"
-                                        is java.security.GeneralSecurityException -> "PHONE_CHANNEL_AUTH_END"
-                                        is java.io.IOException -> "PHONE_CHANNEL_IO_END"
-                                        else -> "PHONE_CHANNEL_ENDED"
-                                    })}
-                                    finally{
-                                        CenterPanelState.clients.remove(target.id,client)
-                                        centerScheduled=false
+                                    }catch(e:Exception){
+                                        android.util.Log.i("TabletCenter",when(e){
+                                            is LyraChannel.PeerClosedException -> "PHONE_PEER_CLOSED"
+                                            is java.net.SocketTimeoutException -> "PHONE_CHANNEL_TIMEOUT"
+                                            else -> "PHONE_CHANNEL_ENDED"
+                                        })
+                                    }finally{
+                                        CenterPanelState.clients.remove(target,client)
                                     }
                                 }
+                                s.centerWorker=worker
+                                worker.invokeOnCompletion {
+                                    if(s.centerWorker===worker)s.centerWorker=null
+                                    probe.finished()
+                                }
+                                worker.start()
                             }
                         }
                         override fun syncOverLan()=pc || target.type==2 || target.type==1

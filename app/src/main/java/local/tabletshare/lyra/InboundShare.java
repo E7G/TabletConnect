@@ -139,6 +139,7 @@ final class InboundShare implements AutoCloseable {
   return true;
  }
  private boolean center(){return gate instanceof CenterChannel;}
+ boolean warmingProfile(){return center()&&!centerReady&&media!=null;}
  private int remote,proxy;
  private long full;
  private String service;
@@ -215,6 +216,11 @@ final class InboundShare implements AutoCloseable {
  private void check(boolean ok)throws IOException{if(!ok)throw new IOException("文件控制阶段错误");}
  private boolean handheld(){return gate instanceof ExpressInbox.Gate&&((ExpressInbox.Gate)gate).handheld();}
  private void stage(String s){
+  if(keyboard()&&foreground() instanceof PcProjection.Display){
+   step=s.replace("键鼠","投屏").replace("文件","投屏");
+   gate.status("电脑投屏 · "+step);
+   return;
+  }
   if(handheld())s=s.replace("电脑","对方");
   step=s;
   if(directEnabled())
@@ -250,6 +256,12 @@ final class InboundShare implements AutoCloseable {
    check(accepted&&(acked||inlineAccepted)&&pair.ready());
    check(consent!=null&&stillActive());
    synergy=new SynergyProtocol.Stream(consent,this::event);
+   if(consent instanceof PcProjection.Display){
+    check(keyDirect&&attached&&secondary!=null&&ExpressInbox.allowedLink(local(),peer()));
+    synergy.attachDisplay(local(),peer());
+    consent.status("已验证电脑直连，等待屏幕参数");
+    return;
+   }
    if(consent instanceof SynergyProtocol.SystemPad){
     SynergyProtocol.SystemPad pad=(SynergyProtocol.SystemPad)consent;
     if(link!=null&&attached&&secondary!=null)link.inputWait(pad.inputWait());
@@ -287,7 +299,13 @@ final class InboundShare implements AutoCloseable {
   centerNote(centerReady?"INBOUND_DATA_STOP":acked?"INBOUND_ACK_STOP":accepted?"INBOUND_ACCEPT_STOP":"INBOUND_HANDSHAKE_STOP");
   if(gate instanceof ExpressInbox.Gate&&((ExpressInbox.Gate)gate).handheld())
    trace(ExpressInbox.Stage.MOBILE_CHANNEL_ERROR);
-  if(gate!=null)gate.status((keyboard()?"键鼠协商中断 · ":handheld()?"小米互传中断 · ":"电脑互传中断 · ")+step);
+  if(consent instanceof PcProjection.Display){
+   android.util.Log.i("TabletDisplay",!keyDirect?"NO_DIRECT":!attached?"DIRECT_FAILED":
+       synergy==null?"CHANNEL_FAILED":"CONTROL_FAILED");
+   ((PcProjection.Display)consent).stopped(!keyDirect?"电脑未请求投屏直连，请检查是否选择了「扩展屏幕到平板」。":
+       !attached?"未能与电脑建立临时直连，请确认没有其他共享任务。":
+       synergy==null?"投屏直连已建立，但电脑未完成视频通道协商。":"电脑投屏参数不兼容，本次连接已结束。");
+  }else if(gate!=null)gate.status((keyboard()?"键鼠协商中断 · ":handheld()?"小米互传中断 · ":"电脑互传中断 · ")+step);
   close();
  }
  void poll(LyraChannel.Receiver active){poll(active,System.nanoTime());}
@@ -344,7 +362,9 @@ final class InboundShare implements AutoCloseable {
     }
    }
    if(centerReady){
-    if(now-deadline>=0){
+    boolean release=profile.yieldPhone(now/1000000L,media==null||media.drained());
+    if(now-deadline>=0||release){
+     if(release)centerNote("PHONE_PROFILE_RELEASED");
      logical(concat(number(1,4),bytes(5,number(1,15001))),true);
      close();return;
     }
@@ -371,7 +391,10 @@ final class InboundShare implements AutoCloseable {
     // message can be sent after the transport's drain check.
     close(true);
    }
-  }catch(Exception e){fail();}
+  }catch(Exception e){
+   if(center())centerNote(media==null?"INBOUND_POLL_FAILED":media.failureStage());
+   fail();
+  }
  }
  boolean handle(byte[] frame,LyraChannel.Receiver active){return handle(frame,active,false);}
  private boolean handle(byte[] frame,LyraChannel.Receiver active,boolean candidate){
@@ -385,7 +408,10 @@ final class InboundShare implements AutoCloseable {
      check(stillActive()&&pair.ready()&&accepted&&(type==4||(frame.length>6&&frame[5]!=0)));
      byte[] decrypted=receivedPayload(frame,pair);
      try{proxy(decrypted,type==5&&frame[5]==1);}finally{Arrays.fill(decrypted,(byte)0);}
-    }catch(Exception e){fail();}
+    }catch(Exception e){
+     centerNote(e instanceof java.security.GeneralSecurityException?"INBOUND_FRAME_AUTH_END":"INBOUND_FRAME_FORMAT_END");
+     fail();
+    }
    }
    return true;
   }
@@ -446,7 +472,10 @@ final class InboundShare implements AutoCloseable {
      close();break;
     default: break;
    }
-  }catch(Exception e){fail();}
+  }catch(Exception e){
+   centerNote(e instanceof java.security.GeneralSecurityException?"INBOUND_LOGICAL_AUTH_END":"INBOUND_LOGICAL_FORMAT_END");
+   fail();
+  }
   return true;
  }
  private void authenticate(Map<Integer,Object> msg)throws Exception{
@@ -500,7 +529,7 @@ final class InboundShare implements AutoCloseable {
   // its deadline, re-approving files or allocating another endpoint.
   if(accepted){
    check(digest!=null&&acceptedRequest!=null&&java.security.MessageDigest.isEqual(digest,acceptedRequest));
-   if(keyboard())check(keyDirect&&consent instanceof SynergyProtocol.SystemPad);
+   if(keyboard())check(keyDirect&&consent instanceof SynergyProtocol.DirectGate);
    if(inbox!=null||synergy!=null)return;
   }
   check(System.nanoTime()-deadline<0);
@@ -619,10 +648,14 @@ final class InboundShare implements AutoCloseable {
   logical(concat(number(1,2),bytes(3,concat(bytes(2,user),number(3,1))),query==null?new byte[0]:bytes(8,query)),true);
  }
  private void acceptRequest()throws Exception{
+  if(consent instanceof PcProjection.Display){
+   check(keyDirect);
+   android.util.Log.i("TabletDisplay","DIRECT_REQUEST");
+  }
   if(keyDirect){
-   check(pair.ready()&&stillActive()&&consent instanceof SynergyProtocol.SystemPad&&
+   check(pair.ready()&&stillActive()&&consent instanceof SynergyProtocol.DirectGate&&
        consent==foreground()&&consent.active()&&join==null&&!accepted);
-   join=((SynergyProtocol.SystemPad)consent).direct();
+   join=((SynergyProtocol.DirectGate)consent).direct();
    check(join!=null);
    query=DirectUpgrade.query(keyAttachment,link==null?0:link.wlanChannel(localIp));
   }
@@ -746,7 +779,11 @@ final class InboundShare implements AutoCloseable {
   if(profile!=null)profile.closeInbound();
   centerReady=false;profile=null;
   if(link!=null&&synergy!=null)link.inputWait(null);
-  if(synergy!=null)try{synergy.returnMouse();}catch(Exception ignored){}
+  if(consent instanceof PcProjection.Display){
+   if(synergy!=null&&attached&&pair!=null&&pair.ready())
+    try{event(PcProjection.exit());}catch(Exception ignored){}
+   ((PcProjection.Display)consent).stopped("电脑投屏通道已断开");
+  }else if(synergy!=null)try{synergy.returnMouse();}catch(Exception ignored){}
   if(consent instanceof SynergyProtocol.SystemPad)((SynergyProtocol.SystemPad)consent).ended();
   if(inbox!=null)inbox.transportClosed(drained);if(pair!=null)pair.clear();
   if(media!=null)media.close();media=null;proxy=0;

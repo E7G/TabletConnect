@@ -42,6 +42,7 @@ $Sources = @('../app/src/main/java/local/tabletshare/lyra/ContinuityText.java','
     '../app/src/main/java/local/tabletshare/lyra/ClipboardControl.java',
     '../app/src/main/java/local/tabletshare/lyra/SdkFileLane.java',
     '../app/src/main/java/local/tabletshare/lyra/SynergyProtocol.java',
+    '../app/src/main/java/local/tabletshare/lyra/PcProjection.java',
     '../app/src/main/java/local/tabletshare/lyra/PadHid.java',
     '../app/src/main/java/local/tabletshare/lyra/TabletHid.java',
     '../app/src/main/java/local/tabletshare/account/AccountHttp.java',
@@ -53,6 +54,7 @@ $Tests = @('local.tabletshare.lyra.RelaySmoke','local.tabletshare.lyra.TextSyncS
     'TransferSmoke', 'CommitSmoke', 'SplitCertificateSmoke', 'HeartbeatSmoke',
     'local.tabletshare.ShareDeviceProfileSmoke',
     'local.tabletshare.lyra.DesktopProtocolSmoke',
+    'local.tabletshare.lyra.PcDisplaySmoke',
     'local.tabletshare.lyra.DesktopFeaturesSmoke',
     'local.tabletshare.lyra.LyraExpressSmoke',
     'local.tabletshare.lyra.GlobalHidSmoke',
@@ -74,9 +76,3 @@ foreach ($Test in $Tests) {
     if ($LASTEXITCODE -ne 0) { throw "Test failed: $Test" }
 }
 Write-Output "All $($Tests.Count) JVM smoke suites passed."
-
-
-
-
-
-

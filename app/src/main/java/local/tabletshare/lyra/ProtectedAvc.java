@@ -10,7 +10,9 @@ import javax.crypto.spec.SecretKeySpec;
 /**
  * Encrypted WFD transport subset. Interop reference: HyperClix wfd/handlers.rs
  * and camera_ts.rs (MIT). The latter describes protected video, not proof that
- * any given desktop source offers this format. Never try an unprotected stream.
+ * any given desktop source offers this format. No unprotected fallback.
+ * The factory PC direct-display uses a separate standard MPEG-TS profile
+ * selected before negotiation, never inferred from a failed protected frame.
  * One video PID, one Annex B access unit per PES, private IV and CBC blocks.
  */
 final class ProtectedAvc implements AutoCloseable {
@@ -21,13 +23,20 @@ final class ProtectedAvc implements AutoCloseable {
 
     private final Output sink;
     private final byte[] key;
+    private final boolean pcDirect;
+    static ProtectedAvc pcDirect(Output sink) { return new ProtectedAvc(sink); }
+    private ProtectedAvc(Output sink) {
+        this.sink=sink;
+        this.key=new byte[0];
+        this.pcDirect=true;
+    }
     private byte[] pending = new byte[65536];
     private int size, expected, pid = -1, continuity = -1, sequence = -1;
     private boolean closed;
     private long ssrc = -1;
     private static final int LIMIT = 4 * 1024 * 1024;
     // An in-order stream goes straight into the PES assembler. Buffer only
-    // encrypted TS payloads that have jumped over a packet, per screen.
+    // TS payloads that have jumped over a packet, per screen.
     private static final int WINDOW=16;
     static final long HOLD_NS=20_000_000L;
     private final byte[][] ahead=new byte[WINDOW][];
@@ -36,6 +45,7 @@ final class ProtectedAvc implements AutoCloseable {
 
     ProtectedAvc(byte[] material, Output sink) {
         if (material.length < 32) throw new IllegalArgumentException();
+        this.pcDirect=false;
         this.key = Arrays.copyOf(material, 16);
         this.sink = sink;
     }
@@ -45,8 +55,21 @@ final class ProtectedAvc implements AutoCloseable {
     }
 
     private void reset() {
+        if(pcDirect)Arrays.fill(pending,0,size,(byte)0);
         size = expected = 0;
         continuity = -1;
+    }
+
+    void pcFormatChanged() throws IOException {
+        if(!pcDirect||closed)throw new IOException("显示连接不支持切换");
+        // Never finish a PES or release a reordered packet from the old
+        // resolution into the replacement codec. Retain the pinned SSRC.
+        reset();
+        for(int i=0;i<ahead.length;i++){
+            if(ahead[i]!=null)Arrays.fill(ahead[i],(byte)0);
+            ahead[i]=null;arrived[i]=0;
+        }
+        queued=0;sequence=-1;pid=-1;
     }
 
     private void loss() throws Exception {
@@ -167,6 +190,17 @@ final class ProtectedAvc implements AutoCloseable {
         if (length < 9) { loss(); return; }
         int end = 9 + (pending[8]&255);
         int flags = pending[7]&255;
+        if(pcDirect){
+            // Standard PES only. Refuse scrambled data and private extensions.
+            if((pending[6]&0xf0)!=0x80 || (flags&1)!=0 || end+4>=length ||
+               pending[end]!=0 || pending[end+1]!=0 ||
+               !(pending[end+2]==1 || (pending[end+2]==0 && pending[end+3]==1)))
+                throw new IOException("电脑未提供标准 AVC 视频");
+            byte[] unit=Arrays.copyOfRange(pending,end,length);
+            try{sink.accessUnit(unit);}
+            finally{Arrays.fill(unit,(byte)0);Arrays.fill(pending,0,length,(byte)0);}
+            return;
+        }
         int iv = 9 + ((flags>>6)==3 ? 10 : (flags>>6)==2 ? 5 : 0);
         if ((flags&32)!=0) iv += 6;
         if ((flags&16)!=0) iv += 3;

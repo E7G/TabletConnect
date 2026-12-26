@@ -16,6 +16,7 @@ final class WfdControl {
     private final int port;
     private final OutputStream out;
     private final Map<String,String> caps=new HashMap<>();
+    private final boolean pcDirect;
     private int used,sequence,options=-1,setup=-1,play=-1;
     private String url,session;
     private boolean done,playing;
@@ -30,6 +31,10 @@ final class WfdControl {
     void trace(java.util.function.Consumer<Stage> listener){trace=listener;}
 
     WfdControl(String peer,int controlPort,int rtpPort,OutputStream out){
+        this(peer,controlPort,rtpPort,out,false);
+    }
+    WfdControl(String peer,int controlPort,int rtpPort,OutputStream out,boolean pcDirect){
+        this.pcDirect=pcDirect;
         this.peer=peer;
         this.port=rtpPort;
         this.out=out;
@@ -48,6 +53,11 @@ final class WfdControl {
         caps.put("wfd_uibc_setting","disable");
         for(String name:new String[]{"audio_codecs","3d_video_formats","uibc_capability","display_edid",
                 "standby_resume_capability","content_protection"}) caps.put("wfd_"+name,"none");
+        if(pcDirect){
+            caps.remove("wfd_content_SP_protection");
+            caps.put("wfd_video_formats","38 00 03 08 000000a0 00000000 00000000 00 0000 0000 00 none none");
+            caps.put("wfd_audio_codecs","AAC 00000001 00");
+        }
     }
     private static void require(boolean ok)throws IOException{
         if(!ok)throw new IOException("不支持的视频协商格式");
@@ -187,6 +197,9 @@ final class WfdControl {
                             url=next;
                             break;
                         case "wfd_trigger_method": trigger=value;break;
+                        case "wfd_content_protection":
+                            if(pcDirect)require(value.equalsIgnoreCase("none"));
+                            break;
                         case "wfd_content_SP_protection":
                             require(value.equals(caps.get("wfd_content_SP_protection")));break;
                     }

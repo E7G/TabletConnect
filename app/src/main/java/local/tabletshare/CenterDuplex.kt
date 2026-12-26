@@ -23,12 +23,15 @@ internal class CenterDuplex(private val gate:CenterChannel,private val grant:()-
     private val exchange=gate.exchange()
     private lateinit var link:LyraChannel
     @Volatile private var open=false
-    fun usable()=open&&grant()
+    private var openedAt=0L
+    private var releaseAt=Long.MAX_VALUE
+    private fun usable()=open&&grant()
     suspend fun request(method:Int):ByteArray {
         val task=Command(method)
-        check(usable()&&pending.compareAndSet(null,task))
+        synchronized(this){
+            check(usable()&&pending.compareAndSet(null,task))
+        }
         try{
-            check(usable())
             return withTimeoutOrNull(8000){task.result.await()}?:error("no reply")
         }finally{
             pending.compareAndSet(task,null)
@@ -46,12 +49,22 @@ internal class CenterDuplex(private val gate:CenterChannel,private val grant:()-
             link.send(it)
             Log.i("TabletCenter","PHONE_POWER_QUERY")
         }
+        openedAt=now
         open=true
     }
     override fun pollTransfer(){
         if(!usable())return
         val now=SystemClock.elapsedRealtime()
-        val task=pending.get()
+        val task=synchronized(this){
+            val queued=pending.get()
+            if(queued==null&&(now>=releaseAt||now-openedAt>=8000||gate.hasInbound())&&
+                (link.profileDrained()||now-openedAt>=10000)){
+                open=false
+                link.close()
+                return
+            }
+            queued
+        }
         if(task!=null&&!task.sent&&task.result.isActive&&now<task.expires){
             task.sent=true
             link.send(CenterChannel.request(task.method,System.currentTimeMillis()))
@@ -63,24 +76,23 @@ internal class CenterDuplex(private val gate:CenterChannel,private val grant:()-
         }
     }
     override fun received(data:ByteArray){
-        var releaseAfterPower=false
+        // Keep the child until the reciprocal reply has left the parent's
+        // queue. A battery reply must not terminate a pending locate command.
         try{
             check(usable())
             val task=pending.get()
             val now=SystemClock.elapsedRealtime()
             if(task!=null&&task.sent&&now<task.expires&&CenterChannel.response(task.method,data)>=0)
                 task.result.complete(data.clone())
-            // The phone exposes one shared device-profile slot. A background
-            // battery read must release it as soon as the response arrives.
-            releaseAfterPower = CenterChannel.response(CenterChannel.POWER,data) >= 0
+            if(CenterChannel.response(CenterChannel.POWER,data)>=0)releaseAt=now+750
             val reply=exchange.receive(data,now,System.currentTimeMillis())
             if(reply!=null&&usable()){
                 link.send(reply)
+                if(releaseAt!=Long.MAX_VALUE)releaseAt=now+750
                 Log.i("TabletCenter",if(reply[0].toInt()==5)"PHONE_POWER_REPLIED" else "PHONE_FIND_REPLIED")
             }
         }finally{
             data.fill(0)
-            if(releaseAfterPower) runCatching { link.close() }
         }
     }
     suspend fun run(c:Context,target:LanDiscovery.Target,full:String,parent:LyraChannel){
@@ -95,8 +107,8 @@ internal class CenterDuplex(private val gate:CenterChannel,private val grant:()-
                 link.use{it.runCenter(parent){grant()}}
             }
         }finally{
-            open=false
-            pending.getAndSet(null)?.result?.completeExceptionally(IllegalStateException("offline"))
+            val task=synchronized(this){open=false;pending.getAndSet(null)}
+            task?.result?.completeExceptionally(IllegalStateException("offline"))
         }
     }
 }

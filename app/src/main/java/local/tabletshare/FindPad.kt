@@ -28,8 +28,9 @@ internal object FindPad {
         private set
     fun available(c:Context):Boolean {
         val nm=c.getSystemService(NotificationManager::class.java)
-        // Create the channel before checking it. Android can deliver a
-        // background locate request before start() has ever opened the UI.
+        // Create the channel before checking it.  The old order checked a
+        // missing channel and then rejected the first background request on
+        // some Android 14 builds.  createNotificationChannel is idempotent.
         if(Build.VERSION.SDK_INT>=26 && nm.getNotificationChannel(CHANNEL)==null)
             nm.createNotificationChannel(NotificationChannel(CHANNEL,"响铃查找",NotificationManager.IMPORTANCE_LOW))
         val permission = Build.VERSION.SDK_INT < 33 ||
@@ -130,7 +131,8 @@ internal object FindPad {
         }catch(_:Exception){android.util.Log.i("TabletCenter","LOCATE_PLAYER_ERROR");stop();CenterChannel.DENIED}
     }
     fun handle(c:Context,owner:Any,method:Int,alarmGrant:()->Boolean,allowed:()->Boolean):Int {
-        val end=SystemClock.elapsedRealtime()+650
+        // Allow a cold main-thread dispatch, still bounded by the PC deadline.
+        val end=SystemClock.elapsedRealtime()+1800
         val task=FutureTask<Int>{
             if(!allowed()||SystemClock.elapsedRealtime()>end)CenterChannel.DENIED
             else when(method){
@@ -141,7 +143,8 @@ internal object FindPad {
             }
         }
         main.post(task)
-        return try{task.get(800,TimeUnit.MILLISECONDS)}catch(_:Exception){
+        return try{task.get(2200,TimeUnit.MILLISECONDS)}catch(_:Exception){
+            android.util.Log.i("TabletCenter","LOCATE_DISPATCH_END")
             task.cancel(false)
             if(method==CenterChannel.START)main.post{release(owner)}
             CenterChannel.DENIED

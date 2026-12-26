@@ -63,6 +63,15 @@ import local.tabletshare.lyra.LanDiscovery
             if (linked && state.target.type in listOf(4,21)) {
                 key(state.target) {
                     val incoming=PeerLinks.request(state.target)
+                    FilledTonalButton(onClick={
+                        PeerLinks.route(state.target)?.let { route ->
+                            context.startActivity(android.content.Intent(context,local.tabletshare.lyra.PcDisplayActivity::class.java)
+                                .putExtra("route",route.token()))
+                        }
+                    },enabled=PeerLinks.route(state.target)!=null && GlobalKeyboard.current==null &&
+                        PeerLinks.synergy==null && !PeerLinks.receiving && PeerLinks.lanInbox==null &&
+                        TextSync.current==null && incoming==null) { Text("电脑扩展屏 / 镜像") }
+                    if(GlobalKeyboard.current!=null)Text("请先结束键鼠共享，再接收电脑画面。")
                     var tab by remember{mutableIntStateOf(if(incoming!=null||GlobalKeyboard.current?.peer===state.target)2 else 0)}
                     val grant=TextSync.current?.takeIf{it.id==target.id}
                     LaunchedEffect(grant){if(grant!=null)tab=0}

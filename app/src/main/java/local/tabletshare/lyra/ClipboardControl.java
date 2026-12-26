@@ -59,6 +59,7 @@ final class ClipboardControl {
  byte[] take(long waitMs)throws IOException,InterruptedException{
   check();return incoming.poll(waitMs,TimeUnit.MILLISECONDS);
  }
+ boolean queued(){return !outgoing.isEmpty();}
  void finish(){finished=true;}
  // Only recheck the bound ticket; do not run file I/O on the parent.
  boolean pump(InboundShare.Wire wire)throws Exception{

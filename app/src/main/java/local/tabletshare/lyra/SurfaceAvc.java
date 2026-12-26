@@ -14,7 +14,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** Per-window AVC decoder. Only the renderer's callback can unlock input. */
 public final class SurfaceAvc implements AutoCloseable {
-    private final int width,height;
+    private int width,height;
     private Runnable firstFrame;
     private final AtomicBoolean rendered = new AtomicBoolean();
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -116,6 +116,22 @@ public final class SurfaceAvc implements AutoCloseable {
                 waitUs=0;
             }
         }
+    }
+
+    // Called only on the WFD worker, before consuming more of the stream.
+    // An old decoder callback cannot satisfy the next display's barrier.
+    synchronized void reconfigure(int w,int h,Runnable renderedAgain)throws IOException{
+        if(closed)return;
+        if(w<160||h<160||w>4096||h>4096||(long)w*h>4096L*2160||renderedAgain==null)
+            throw new IOException("不支持的显示尺寸");
+        if(w!=width||h!=height){
+            if(sps!=null)Arrays.fill(sps,(byte)0);
+            if(pps!=null)Arrays.fill(pps,(byte)0);
+            sps=pps=null;
+            width=w;height=h;
+        }
+        if(!surface.isValid())throw new IOException("显示区域已关闭");
+        surface(surface,renderedAgain);
     }
 
     synchronized void surface(Surface next) throws IOException {

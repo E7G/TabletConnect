@@ -16,30 +16,57 @@ import local.tabletshare.lyra.*
 
 internal object CenterPanelState {
     private data class Sample(val charge:DevicePower,val expires:Long)
-    // Discovery creates a new Target object on every scan. Keep samples by
-    // certified ID so Pad4 and Pad5 cannot overwrite or hide each other.
-    private val samples=mutableStateMapOf<String,Sample>()
-    private val declines=mutableStateMapOf<String,Int>()
+    // Only a verified live Target owns samples or commands. A scan ID is a
+    // short routing hint; it cannot transfer ownership across a rebind.
+    private val samples=mutableStateMapOf<LanDiscovery.Target,Sample>()
+    private val declines=mutableStateMapOf<LanDiscovery.Target,Int>()
+    val clients=mutableMapOf<LanDiscovery.Target,CenterDuplex>()
+    private val watchers=java.util.concurrent.ConcurrentHashMap<LanDiscovery.Target,MutableSet<Any>>()
+    fun visible(t:LanDiscovery.Target)=watchers.containsKey(t)
+    private val manual=mutableSetOf<LanDiscovery.Target>()
+    fun manualBusy(t:LanDiscovery.Target)=t in manual
+    fun begin(t:LanDiscovery.Target)=manual.add(t)
+    fun finish(t:LanDiscovery.Target){manual.remove(t)}
     fun declined(t:LanDiscovery.Target,status:Int){
-        if(PeerLinks.pinned(t)!=null)declines[t.id]=status
+        if(PeerLinks.pinned(t)!=null)declines[t]=status
     }
-    fun refusal(t:LanDiscovery.Target)=declines[t.id]
-    val clients=mutableMapOf<String,CenterDuplex>()
-    fun remove(t:LanDiscovery.Target){ samples.remove(t.id);clients.remove(t.id);declines.remove(t.id) }
+    fun refusal(t:LanDiscovery.Target)=declines[t]
+    fun remove(t:LanDiscovery.Target){
+        samples.remove(t);clients.remove(t);declines.remove(t);watchers.remove(t);manual.remove(t)
+    }
+    fun recent(t:LanDiscovery.Target)=(samples[t]?.expires?:0L)>SystemClock.elapsedRealtime()
     fun record(t:LanDiscovery.Target,percent:Int,plug:Int){
         if(PeerLinks.pinned(t)!=null && percent in 0..100 && plug in 0..15){
-            declines.remove(t.id)
-            // MiLink sends EXTRA_PLUGGED, not BATTERY_STATUS_CHARGING/FULL.
-            samples[t.id]=Sample(DevicePower(percent,null,plugged=plug),SystemClock.elapsedRealtime()+90000)
+            declines.remove(t)
+            samples[t]=Sample(DevicePower(percent,null,plugged=plug),SystemClock.elapsedRealtime()+90000)
+        }
+    }
+    @Composable private fun watch(t:LanDiscovery.Target){
+        val host=LocalContext.current as? androidx.lifecycle.LifecycleOwner ?: return
+        val route=PeerLinks.shareRoute(t)?:return
+        DisposableEffect(host,t,route){
+            val tag=Any()
+            fun hide(){ watchers.computeIfPresent(t){_,set->set.apply { remove(tag) }.takeIf { it.isNotEmpty() }} }
+            val observer=androidx.lifecycle.LifecycleEventObserver { _,event ->
+                when(event){
+                    androidx.lifecycle.Lifecycle.Event.ON_RESUME ->
+                        watchers.compute(t){_,set->(set?:mutableSetOf()).apply{add(tag)}}
+                    androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> hide()
+                    else -> Unit
+                }
+            }
+            host.lifecycle.addObserver(observer)
+            onDispose { host.lifecycle.removeObserver(observer);hide() }
         }
     }
     @Composable fun power(t:LanDiscovery.Target):DevicePower?{
-        val sample=samples[t.id]?:return null
+        if(t.type==1)watch(t)
+        val sample=samples[t]?:return null
         LaunchedEffect(t,sample){
             delay((sample.expires-SystemClock.elapsedRealtime()).coerceAtLeast(0))
             // A sample can expire while a live channel still owns the only
             // profile slot. Only an unbind may remove that active client.
-            if(samples[t.id]===sample)samples.remove(t.id)
+            if(samples[t]===sample)samples.remove(t)
         }
         return sample.charge.takeIf{SystemClock.elapsedRealtime()<sample.expires}
     }
@@ -53,7 +80,7 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
         try{
             runInterruptible(Dispatchers.IO){shared.get(8,java.util.concurrent.TimeUnit.SECONDS)}
         }finally{shared.cancel(false)}
-    }else CenterPanelState.clients[t.id]?.takeIf{it.usable()}?.request(method)?:runInterruptible(Dispatchers.IO){
+    }else CenterPanelState.clients[t]?.request(method)?:runInterruptible(Dispatchers.IO){
         fun active()=TextSync.channels[t.id]===parent && parent.lanEndpoint()!=null &&
             AutoLinks.centerBound(c,t,pin)
         check(active())
@@ -114,6 +141,7 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
         if(busy||PeerLinks.pinned(target)!=pin)return
         busy=true;note="正在连接设备…"
         scope.launch {
+            if(!CenterPanelState.begin(target)){busy=false;note="设备正在同步，请稍后再试";return@launch}
             try{ note=centerRequest(c,target,pin,method) }
             catch(e:CancellationException){throw e}
             catch(e:LyraChannel.ProfileDeclinedException){
@@ -124,7 +152,7 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
             catch(_:java.util.concurrent.TimeoutException){note="对方未在 8 秒内回复，未重复发送"}
             catch(_:LyraChannel.PeerClosedException){note="对方已关闭设备状态通道"}
             catch(_:Exception){note="未收到回执，请检查对方是否在线并支持该功能"}
-            finally{busy=false}
+            finally{CenterPanelState.finish(target);busy=false}
         }
     }
     if(confirm)AlertDialog(onDismissRequest={confirm=false},title={Text("响铃查找？")},

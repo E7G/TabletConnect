@@ -220,9 +220,10 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   if(replies.isEmpty())throw new AssertionError("no reply at "+step);
   return replies.remove();
  }
- private void handle(byte[] b){ok(server.handle(b,this));}
+ private void handle(byte[] b){ok(server.handle(b,activeReceiver));}
+ private String incomingService(){return activeReceiver instanceof PcProjection.Display?SynergyProtocol.SERVICE:SERVICE;}
  private void authenticate(LyraAccountAuth pc)throws Exception{
-  handle(logicalRequest(SERVICE,48,pc.accountFeature(),FULL));
+  handle(logicalRequest(incomingService(),48,pc.accountFeature(),FULL));
   ok(logicalMessage(nextReply()).type==5);
   handle(authFrame(pc.start(),128,FULL));pc.accept(logicalMessage(nextReply()).authData);
   handle(authFrame(pc.nextHandshake(),128,FULL));pc.accept(logicalMessage(nextReply()).authData);
@@ -304,7 +305,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   byte[] readControl()throws Exception{
    long deadline=System.nanoTime()+3_000_000_000L;
    while(System.nanoTime()<deadline){
-    owner.server.poll(owner);
+    owner.server.poll(owner.activeReceiver);
     DatagramPacket p=new DatagramPacket(new byte[4096],4096);
     try{carrier.receive(p);}catch(SocketTimeoutException empty){continue;}
     ok(loop.equals(p.getAddress()));
@@ -327,7 +328,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   byte[] body=concat(number(1,12),number(2,1),number(3,separate?0:FULL),bytes(4,mediaKey),
      separate?concat(number(5,1),bytes(16,new byte[]{4,5})):new byte[0]);
   byte[] user=inline?concat(number(1,2),text(2,handheld()?"com.miui.mishare.connectivity":"pcmanager"),bytes(10,body)):new byte[0];
-  byte[] req=concat(number(1,1),bytes(2,concat(number(1,1),text(2,SERVICE),bytes(3,user),
+  byte[] req=concat(number(1,1),bytes(2,concat(number(1,1),text(2,incomingService()),bytes(3,user),
        number(4,16),number(5,10000),number(6,32))));
   // Synthetic Android role query: GO offered, no PC AP fallback.
   byte[] first=req;
@@ -682,7 +683,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  }
  private void centerSdk(LyraAccountAuth c,boolean pc)throws Exception{
   CenterChannelCheck host=new CenterChannelCheck();
-  host.handset=!pc;
+  host.handset=!pc;host.phone=!pc;
   CenterChannel profile=new CenterChannel(host);
   activeReceiver=profile;
   server.centerOnly();
@@ -720,9 +721,19 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    sender.confirm(recvPacket());
    if(pc){
     host.allowed=true;
-    byte[] go=concat(new byte[]{3,0,1},"Account/PC".getBytes(java.nio.charset.StandardCharsets.UTF_8));
-    sendPacket(81,sent++,sender.encode(go));
-    ok(CenterChannel.response(1,sender.decode(recvPacket()))==0&&host.playing);
+    // The manager can send six messages immediately after association;
+    // use synthetic power/status commands, not a recording of the user.
+    byte[] go=concat(new byte[]{3,0,1},"Account/Laptop".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+    byte[] power=CenterChannel.request(0,0),status=CenterChannel.request(3,0);
+    ok(go.length==17);
+    for(byte[] command:new byte[][]{power,go,status,power,status,power})
+     sendPacket(81,sent++,sender.encode(command));
+    for(int method:new int[]{0,1,3,0,3,0}){
+     int value=CenterChannel.response(method,sender.decode(recvPacket()));
+     ok(value==(method==0?73:method==1?0:100));
+    }
+    ok(host.playing&&host.count==1);
+    System.out.println("PASS: six-frame post-association burst, battery + locate + status, one simulated start");
     sendPacket(81,sent++,sender.encode(new byte[]{3,0,2}));
     ok(CenterChannel.response(2,sender.decode(recvPacket()))==0&&!host.playing&&host.count==2);
     System.out.println("PASS: compact PC locate on verified UDP/KCP SDK, start and header-only stop");
@@ -739,12 +750,45 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    long limit=System.nanoTime()+2000000000L;
    while(!reply.isDone()&&System.nanoTime()<limit)server.poll(profile);
    ok(reply.isDone()&&Arrays.equals(reply.join(),battery)&&host.seen==69);
+   for(int i=0;i<3;i++)server.poll(profile);
+   server.poll(profile,System.nanoTime()+2500000000L);
+   ok(!profile.hasInbound()&&!server.usingSocket()&&host.count==0&&!asked&&!saved);
+   ok(logicalMessage(nextReply(),c).type==4);
    host.live=false;
    server.poll(profile);
-   ok(!server.usingSocket()&&host.count==0&&!asked&&!saved);
+   System.out.println("PASS: phone profile warmed, received reciprocal power, sent logical disconnect, released slot");
   }
  }
+ private void checkDisplay(LyraAccountAuth pc)throws Exception{
+  PcDisplaySmoke screen=new PcDisplaySmoke();
+  screen.join=direct;screen.local=loop;screen.peer=loop;
+  activeReceiver=screen;
+  migrate(pc,true,true);
+  send(PcDisplaySmoke.frame(1,bytes(1,number(2,1))));
+  byte[] sdk=recvPacket();
+  Frame wrapper=parse(LyraAccountAuth.crypt(Cipher.DECRYPT_MODE,mediaKey,Arrays.copyOfRange(sdk,8,sdk.length)));
+  ok(wrapper.branch==1&&Integer.valueOf(5).equals(wrapper.types.get(0)));
+  byte[] reply=wrapper.fields.get(0);
+  ok(screen.extended&&screen.plays==0&&Arrays.equals(reply,PcDisplaySmoke.frame(2,
+      concat(number(1,1920),number(2,1200),number(3,84),number(4,1200)))));
+  send(PcDisplaySmoke.confirm(7236));
+  long until=System.nanoTime()+2000000000L;
+  while(screen.plays==0&&System.nanoTime()<until)server.poll(screen);
+  ok(screen.plays==1&&!asked&&!saved);
+  screen.active=false;
+  server.poll(screen);
+  ok(!server.usingSocket()&&screen.stops==1&&direct.closures==1);
+  System.out.println("PASS: PC display authenticated control, simulated direct migration, real KCP/SDK, extension reply + confirm, release");
+ }
  static void run(LyraAccountAuth parent,KeyPair pc,KeyPair pad)throws Exception{
+  DirectLoop wire=new DirectLoop();
+  LanInboxCheck display=new LanInboxCheck(parent,wire);
+  LyraAccountAuth computer=new LyraAccountAuth(InboxCheck.id(pc,pad));
+  try{display.checkDisplay(computer);}
+  finally{
+   computer.clear();display.server.close();display.link.close();display.udp.close();
+   wire.carrier.close();Files.delete(display.folder.toPath());
+  }
   for(boolean desktop:new boolean[]{true,false}){
   LanInboxCheck center=new LanInboxCheck(parent);
   LyraAccountAuth phone=new LyraAccountAuth(InboxCheck.id(pc,pad));
@@ -865,4 +909,3 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   System.out.println("PASS: authenticated incoming SDK/KCP + TCP loopback, abandoned request recovery, bad association, split offer, 88-byte SHA-256 commit, hash mismatch, foreground withdrawal");
  }
 }
-

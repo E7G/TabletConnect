@@ -21,7 +21,21 @@ public final class CenterChannel implements LyraChannel.Receiver {
   int ring(int method);
   default boolean queryBattery(){return false;}
   default boolean desktop(){return false;}
+  default boolean phonePeer(){return false;}
   default void observed(int percent,int plug){}
+ }
+ // One foreground probe per visit. The first request must work even if
+ // the tablet was just booted; a busy/declined peer is never polled in a loop.
+ public static final class Probe {
+  private long last=-1;
+  private boolean consumed,running;
+  public synchronized boolean schedule(long now,boolean visible,boolean eligible){
+   if(!visible){consumed=false;return false;}
+   if(!eligible||running||consumed||now<0||last>=0&&now-last<90000)return false;
+   consumed=true;running=true;last=now;
+   return true;
+  }
+  public synchronized void finished(){running=false;}
  }
  private final Host host;
  public static int packPower(int level,int plug){
@@ -58,8 +72,10 @@ public final class CenterChannel implements LyraChannel.Receiver {
   if(current==null)return null;
   if(!active())throw new IllegalStateException("设备已离线");
   Pending command=new Pending(method);
-  if(!current.pending.compareAndSet(null,command))throw new IllegalStateException("正在处理另一请求");
-  if(inbound.get()!=current||!active())current.closeInbound();
+  synchronized(current){
+   if(current.closed||inbound.get()!=current||!active())throw new IllegalStateException("设备状态通道已结束");
+   if(!current.pending.compareAndSet(null,command))throw new IllegalStateException("正在处理另一请求");
+  }
   return command.answer;
  }
  private long lastCommand;
@@ -71,8 +87,17 @@ public final class CenterChannel implements LyraChannel.Receiver {
   * consume only the first frame and immediately close the channel. */
  public final class Exchange {
   private boolean pcLane;
+  private long phoneIdle=-1;
+  // A shared channel on the phone can prevent it querying another tablet.
+  // Retire only our own child after the response and its transport ACK.
+  synchronized boolean yieldPhone(long elapsed,boolean drained){
+   if(closed||!host.phonePeer()||!drained||pending.get()!=null||phoneIdle<0||
+      elapsed-phoneIdle<2000)return false;
+   closeInbound();
+   return true;
+  }
   private final AtomicReference<Pending> pending=new AtomicReference<>();
-  void closeInbound(){
+  synchronized void closeInbound(){
    closed=true;
    pcPower.compareAndSet(this,null);
    inbound.compareAndSet(this,null);
@@ -102,7 +127,10 @@ public final class CenterChannel implements LyraChannel.Receiver {
     return request(task.method,System.currentTimeMillis());
    }
    if(inbound.get()!=null&&inbound.get()!=this)return null;
-   if(asked<0||now-asked>=60000){asked=now;return request(POWER,now);}
+   if(asked<0||now-asked>=60000){
+    if(host.phonePeer()&&phoneIdle<0)phoneIdle=now+8000; // silent peer: yield after 10 s
+    asked=now;return request(POWER,now);
+   }
    return changed(now);
   }
   private byte[] changed(long now){
@@ -120,7 +148,10 @@ public final class CenterChannel implements LyraChannel.Receiver {
    if(pcLane)pcPower.compareAndSet(this,null);
    Pending task=pending.get();
    if(task!=null&&task.sent&&!task.expired()&&inbound.get()==this&&response(task.method,data)>=0&&
-       pending.compareAndSet(task,null))task.answer.complete(data.clone());
+       pending.compareAndSet(task,null)){
+    phoneIdle=elapsed;
+    task.answer.complete(data.clone());
+   }
    int level=response(POWER,data);
    if(level>=0){
     // First response must follow our own query. An established duplex
@@ -133,11 +164,13 @@ public final class CenterChannel implements LyraChannel.Receiver {
      supported=true;
      accepted=elapsed;
      remote=state;
+     phoneIdle=elapsed;
      host.observed(level,data[4]);
     }
     return null;
    }
    byte[] reply=answer(data,wall,pcLane,elapsed);
+   if(reply!=null)phoneIdle=elapsed;
    if(reply!=null&&reply[0]==5){
     supported=true;sent=elapsed;last=(reply[3]<<8)|reply[4];
     if(pcLane&&reply[2]==(byte)128)pcPower.set(this);
@@ -157,7 +190,7 @@ public final class CenterChannel implements LyraChannel.Receiver {
   if(method==STATUS)return new byte[]{3,0,3};
   if(method!=START&&method!=STOP)throw new IllegalArgumentException();
   return LyraProtocol.concat(new byte[]{3,0,(byte)method},
-      ("Xiaomi/MI PAD 4/"+now).getBytes(StandardCharsets.UTF_8));
+      ("Android/TabletConnect/"+now).getBytes(StandardCharsets.UTF_8));
  }
  public static int response(int method,byte[] body){
   if(body==null)return -1;

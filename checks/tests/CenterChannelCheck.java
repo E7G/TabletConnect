@@ -20,11 +20,52 @@ final class CenterChannelCheck implements CenterChannel.Host {
   if(m==3)return playing?100:101;
   count++;playing=m==1;return 0;
  }
- boolean handset=true;
+ boolean handset=true,phone;
+ public boolean phonePeer(){return phone;}
  public boolean desktop(){return !handset;}
  public boolean queryBattery(){return handset;}
  int readings,lastPlug=-1;
  public void observed(int percent,int plug){seen=percent;lastPlug=plug;readings++;}
+ private static void phoneFairness(){
+  CenterChannel.Probe probe=new CenterChannel.Probe();
+  ok(!probe.schedule(400,false,true)&&!probe.schedule(450,true,false));
+  ok(probe.schedule(500,true,true)); // no 15 minute penalty after boot
+  ok(!probe.schedule(600,true,true));
+  probe.finished();
+  ok(!probe.schedule(200000,true,true)); // no periodic poll on a stationary page
+  ok(!probe.schedule(200001,false,true)&&probe.schedule(200002,true,true));probe.finished();
+  ok(!probe.schedule(201000,false,true)&&!probe.schedule(201001,true,true));
+  ok(probe.schedule(291000,true,true));probe.finished();
+  long wall=System.currentTimeMillis();
+  CenterChannelCheck host=new CenterChannelCheck();
+  host.phone=true;
+  CenterChannel phoneGate=new CenterChannel(host);
+  CenterChannel.Exchange lane=phoneGate.openInbound(false);
+  byte[] ask=CenterChannel.request(CenterChannel.POWER,wall);
+  ok(Arrays.equals(lane.tick(0),ask)&&!lane.yieldPhone(9999,true)&&lane.yieldPhone(10000,true));
+  ok(!phoneGate.hasInbound());
+  lane=phoneGate.openInbound(false);
+  ok(lane.receive(ask,12000,wall)[3]==73);
+  ok(!lane.yieldPhone(13999,true)&&!lane.yieldPhone(14000,false));
+  java.util.concurrent.CompletableFuture<byte[]> query=phoneGate.submit(CenterChannel.STATUS);
+  ok(!lane.yieldPhone(14001,true));
+  ok(Arrays.equals(lane.tick(14002),new byte[]{3,0,3}));
+  lane.receive(ask,14003,wall);
+  ok(!lane.yieldPhone(16500,true)&&!query.isDone());
+  lane.receive(new byte[]{6,1,3,101},17000,wall);
+  ok(query.isDone()&&!lane.yieldPhone(18999,true)&&lane.yieldPhone(19000,true));
+  ok(!phoneGate.hasInbound()&&phoneGate.submit(CenterChannel.POWER)==null);
+  CenterChannel.Exchange newer=phoneGate.openInbound(false);
+  lane.closeInbound();
+  ok(phoneGate.hasInbound()&&newer.receive(ask,19001,wall)[3]==73);
+  newer.closeInbound();
+  host.phone=false;host.handset=false;
+  CenterChannel.Exchange pc=phoneGate.openInbound(true);
+  pc.receive(ask,100,wall);
+  ok(!pc.yieldPhone(85000,true));
+  pc.closeInbound();
+  System.out.println("PASS: no background redial, first-boot probe, phone idle release after ACK, manual command held, PC isolation");
+ }
  private static void continuousPower(){
   long wall=System.currentTimeMillis();
   CenterChannelCheck host=new CenterChannelCheck();
@@ -128,6 +169,7 @@ final class CenterChannelCheck implements CenterChannel.Host {
   }finally{for(InboundShare slot:slots)slot.close();for(LyraAccountAuth c:peers)c.clear();}
  }
  static void run(LyraAccountAuth parent,KeyPair pc,KeyPair pad)throws Exception{
+  phoneFairness();
   continuousPower();
   CenterChannelCheck desktop=new CenterChannelCheck();
   CenterChannel model=new CenterChannel(desktop);

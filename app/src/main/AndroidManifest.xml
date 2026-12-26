@@ -56,6 +56,7 @@
         <activity android:name="local.tabletshare.AboutActivity" android:exported="false"/>
         <activity android:name="local.tabletshare.AddPhoneAppActivity" android:exported="false" android:resizeableActivity="true" android:windowSoftInputMode="adjustResize"/>
         <activity android:name="local.tabletshare.FileNoticeActivity" android:exported="false" android:noHistory="true"/>
+        <activity android:name="local.tabletshare.lyra.PcDisplayActivity" android:exported="false" android:screenOrientation="sensorLandscape" android:configChanges="orientation|screenSize|keyboardHidden" android:excludeFromRecents="true"/>
         <activity android:name="local.tabletshare.TabletDesktopActivity" android:exported="false" android:resizeableActivity="true" android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity android:name="local.tabletshare.PhoneRelayActivity" android:exported="false" android:resizeableActivity="true" android:excludeFromRecents="true" android:configChanges="orientation|screenSize|keyboardHidden"/>
         <activity android:name="local.tabletshare.DesktopActivity" android:exported="false" android:launchMode="singleTask" android:taskAffinity="${applicationId}.desktop" android:resizeableActivity="true" android:configChanges="orientation|screenSize|keyboardHidden"/>

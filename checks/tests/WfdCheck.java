@@ -35,7 +35,7 @@ final class WfdCheck {
         out.reset();
         push(sink,req("GET_PARAMETER",12,"wfd_audio_codecs\r\n"));
         ok(out.toString("US-ASCII").endsWith("\r\n\r\nwfd_audio_codecs: none\r\n"));
-        System.out.println("PASS: Pad5 WFD M3 v2-only query, legacy isolation and fragmented reads");
+        System.out.println("PASS: Tablet WFD M3 v2-only query, legacy isolation and fragmented reads");
     }
     static void exchange()throws Exception{
         ByteArrayOutputStream tx=new ByteArrayOutputStream();
