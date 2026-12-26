@@ -194,6 +194,34 @@ final class InboundShare implements AutoCloseable {
  private long deadline;
  private String step;
  private byte[] quick,inlinePort;
+ // LAN and direct traffic have different ordering. The next file hello
+ // can arrive over the parent before the final receipt ACK over P2P.
+ private byte[] nextFileHello;
+ private long nextFileUntil;
+ private void rememberFileHello(byte[] frame,byte[] body){
+  if(nextFileHello!=null||frame.length>8192||frame[1]!=4||
+     ((frame[2]&255)<<8|(frame[3]&255))!=frame.length||body==null||inbox==null||
+     !inbox.awaitingReceiptAck()||!stillActive())return;
+  try{
+   Map<Integer,Object> hello=fields(body);
+   if(value(hello,1)!=5||!(hello.get(6) instanceof byte[]))return;
+   Map<Integer,Object> sync=fields((byte[])hello.get(6));
+   if(!(sync.get(4) instanceof byte[])||
+      !Arrays.equals((byte[])sync.get(4),service.getBytes(StandardCharsets.UTF_8)))return;
+   // Do not queue service actions, ports, or any migration attachment.
+   if(sync.containsKey(8)){
+    if(!(sync.get(8) instanceof byte[]))return;
+    byte[] embedded=(byte[])sync.get(8);
+    if(embedded.length!=0&&value(fields(embedded),1)!=6)return;
+   }
+   nextFileHello=frame.clone();
+   nextFileUntil=System.nanoTime()+2_000_000_000L;
+  }catch(RuntimeException ignored){/* A malformed second hello must not stop the first batch. */}
+ }
+ private void clearNextFile(){
+  if(nextFileHello!=null)Arrays.fill(nextFileHello,(byte)0);
+  nextFileHello=null;
+ }
  private byte[] acceptedRequest;
  private final SdkFileLane.DirectBinding portBinding=new SdkFileLane.DirectBinding();
  private boolean rejectedDuplicate;
@@ -311,6 +339,7 @@ final class InboundShare implements AutoCloseable {
  void poll(LyraChannel.Receiver active){poll(active,System.nanoTime());}
  void poll(LyraChannel.Receiver active,long now){
   if(gate==null)return;
+  if(nextFileHello!=null&&now-nextFileUntil>=0)clearNextFile();
   if(gate!=select(active,service)||!stillActive()){close();return;}
   try{
    if(held!=null&&!accepted&&now-deadline<0){
@@ -389,7 +418,19 @@ final class InboundShare implements AutoCloseable {
    if(inbox.done()&&(media==null||media.drained())&&(secondary==null||secondary.drained())){
     // done() is published after the last queue insertion. No additional
     // message can be sent after the transport's drain check.
-    close(true);
+    // Only a drained receipt can hand off. A timeout, remote close, or
+    // grant change discards the hello. Never inherit child authentication.
+    byte[] waiting=nextFileHello;
+    LyraChannel.Receiver previous=gate;
+    String previousService=service;
+    long until=nextFileUntil;
+    nextFileHello=null;
+    try{
+     close(true);
+     if(waiting!=null&&gate==null&&System.nanoTime()-until<0&&
+        previous==select(active,previousService)&&previous.active()&&parent.ready())
+      handle(waiting,previous,false);
+    }finally{if(waiting!=null)Arrays.fill(waiting,(byte)0);}
    }
   }catch(Exception e){
    if(center())centerNote(media==null?"INBOUND_POLL_FAILED":media.failureStage());
@@ -422,6 +463,11 @@ final class InboundShare implements AutoCloseable {
    if(active==null||!active.active()||!parent.ready())return true;
    int from=(int)value(meta,1),to=(int)value(meta,2);
    boolean encrypted=value(meta,4)==1;
+   if(!candidate&&!encrypted&&to==0&&from>=1&&from<=255&&id!=full&&id>0&&id<=0xffffffffL&&
+      gate instanceof ExpressInbox.Gate&&gate==select(active,service)&&inbox!=null){
+    if(meta.get(5) instanceof byte[])rememberFileHello(frame,(byte[])meta.get(5));
+    return true;
+   }
    byte[] body=(byte[])meta.get(5);
    // The manager sometimes reissues a request with a different logical id
    // when it abandons transport selection. Never replace a granted channel.
@@ -795,6 +841,7 @@ final class InboundShare implements AutoCloseable {
  }
  @Override public void close(){close(false);}
  private void close(boolean drained){
+  clearNextFile();
   if(profile!=null)profile.closeInbound();
   centerReady=false;profile=null;
   if(link!=null&&synergy!=null)link.inputWait(null);

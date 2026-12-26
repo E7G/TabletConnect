@@ -26,11 +26,11 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  private final byte[] mediaKey=new byte[32];
  private final InetAddress loop;
  private final File folder;
- private final DatagramSocket udp;
+ private DatagramSocket udp;
  private final LyraChannel link;
  private final InboundShare server;
  private LyraChannel.Receiver activeReceiver=this;
- private final DirectLoop direct;
+ private DirectLoop direct;
  @Override public boolean directEnabled(){return direct!=null;}
  private final DirectUpgrade.Background background=new DirectUpgrade.Background();
  @Override public DirectUpgrade.Join direct(){
@@ -216,7 +216,8 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   link=new LyraChannel("00150323",new byte[0],listener,parent,"fixture","Test Pad");
   if(path!=null){
    path.owner=this;
-   server=new InboundShare(link,parent,4,loop,loop,"pc","local.test",replies::add,path);
+   server=new InboundShare(link,parent,4,loop,loop,"pc","local.test",replies::add,
+       (local,offer,sink)->direct.open(local,offer,sink));
   }else server=new InboundShare(link,parent,4,loop,loop,"pc","local.test",replies::add);
  }
  private byte[] nextReply(){
@@ -224,12 +225,26 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   return replies.remove();
  }
  private void handle(byte[] b){ok(server.handle(b,activeReceiver));}
- private String incomingService(){return activeReceiver instanceof PcProjection.Display?SynergyProtocol.SERVICE:SERVICE;}
+ private static final String MAC_SERVICE="com.xiaomi.hyperConnect:miLyraShareTransfer";
+ private enum Route { DIRECT, PHONE_DIRECT, TABLET_DIRECT, LAN, MAC_LAN }
+ private enum Overlap { NONE, NEXT, EXPIRED, REVOKED }
+ private Route route;
+ private Overlap overlap=Overlap.NONE;
+ private boolean preannounced;
+ private int childId=FULL;
+ private String incomingService(){
+  if(activeReceiver instanceof PcProjection.Display)return SynergyProtocol.SERVICE;
+  return route==Route.MAC_LAN?MAC_SERVICE:SERVICE;
+ }
+ private byte[] hello(int id){
+  return logicalRequest(incomingService(),route==Route.MAC_LAN?16:48,new byte[]{42},id);
+ }
  private void authenticate(LyraAccountAuth pc)throws Exception{
-  handle(logicalRequest(incomingService(),48,pc.accountFeature(),FULL));
+  if(!preannounced)
+   handle(logicalRequest(incomingService(),route==Route.MAC_LAN?16:48,pc.accountFeature(),childId));
   ok(logicalMessage(nextReply()).type==5);
-  handle(authFrame(pc.start(),128,FULL));pc.accept(logicalMessage(nextReply()).authData);
-  handle(authFrame(pc.nextHandshake(),128,FULL));pc.accept(logicalMessage(nextReply()).authData);
+  handle(authFrame(pc.start(),128,childId));pc.accept(logicalMessage(nextReply()).authData);
+  handle(authFrame(pc.nextHandshake(),128,childId));pc.accept(logicalMessage(nextReply()).authData);
   ok(pc.ready());
  }
  private byte[] preferDirect(LyraAccountAuth pc,byte[] user)throws Exception{
@@ -328,7 +343,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  private void migrate(LyraAccountAuth pc,boolean inline,boolean separate)throws Exception{
   authenticate(pc);
   new SecureRandom().nextBytes(mediaKey);
-  byte[] body=concat(number(1,12),number(2,1),number(3,separate?0:FULL),bytes(4,mediaKey),
+  byte[] body=concat(number(1,12),number(2,1),number(3,separate?0:childId),bytes(4,mediaKey),
      separate?concat(number(5,1),bytes(16,new byte[]{4,5})):new byte[0]);
   byte[] user=inline?concat(number(1,2),text(2,handheld()?"com.miui.mishare.connectivity":"pcmanager"),bytes(10,body)):new byte[0];
   byte[] req=concat(number(1,1),bytes(2,concat(number(1,1),text(2,incomingService()),bytes(3,user),
@@ -340,7 +355,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    byte[] query=concat(number(1,2),bytes(3,concat(bytes(1,number(1,32)),bytes(5,roles))));
    first=concat(req,bytes(8,query));
   }
-  handle(InboxCheck.reply(1,128,FULL,true,pc.encrypt(first)));
+  handle(InboxCheck.reply(1,128,childId,true,pc.encrypt(first)));
   LogicalMessage decision=logicalMessage(nextReply(),pc);
   ok(decision.type==2&&fields(decision.raw).containsKey(8)&&replies.isEmpty()&&!server.usingSocket());
   byte[] advertisement=DirectSmoke.offer("DIRECT-xyFixture","192.168.49.1",direct.carrier.getLocalPort(),32);
@@ -354,7 +369,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    advertisement=concat(number(1,1),bytes(2,bytes(1,concat(number(1,32),bytes(5,wifi)))));
   }
   byte[] attach=concat(inline?req:number(1,3),bytes(8,advertisement));
-  handle(InboxCheck.reply(1,128,FULL,true,pc.encrypt(attach)));
+  handle(InboxCheck.reply(1,128,childId,true,pc.encrypt(attach)));
   if(inline)ok(logicalMessage(nextReply(),pc).type==2);
   ok(replies.isEmpty()&&!asked);
   byte[] sync=direct.readControl();
@@ -365,13 +380,13 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   Map<Integer,Object> intro=DirectSmoke.sub(DirectSmoke.sub(fields(hello.raw),8),4);
   ok(DirectSmoke.sub(intro,5).equals(Map.of(1,32L,2,44L,3,149L)));
   byte[] ack=concat(number(1,7),bytes(8,concat(number(1,4),bytes(5,new byte[0]))));
-  direct.sendControl(InboxCheck.reply(1,128,FULL,true,pc.encrypt(ack)));
+  direct.sendControl(InboxCheck.reply(1,128,childId,true,pc.encrypt(ack)));
   byte[] request=channelFrame(2,body);
   if(!inline||separate)direct.sendControl(sdkReply(pc,128,request));
   byte[] accepted=receivedPayload(direct.readControl(),pc);
   ok(accepted[2]==3&&replies.isEmpty()&&!asked);
   if(inline&&!separate){
-   byte[] bad=channelFrame(2,concat(number(1,12),number(2,1),number(3,FULL+1),bytes(4,mediaKey)));
+   byte[] bad=channelFrame(2,concat(number(1,12),number(2,1),number(3,childId+1),bytes(4,mediaKey)));
    direct.sendControl(sdkReply(pc,128,bad));
   }
   direct.sendControl(sdkReply(pc,128,request));
@@ -483,7 +498,12 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    server.poll(this);ok(!confirmed);
    send(business(1,Arrays.copyOfRange(offer,7,offer.length)));
    Frame accepted=receive(2);ok(confirmed&&!saved&&fields(accepted.fields.get(1)).get(1).equals(2L));
-   send(choice(3,integer(0,2),node(1,1,new byte[]{0}),longInteger(2,DATA.length),string(3,""),string(4,"C:\\Test\\"+name),string(5,"f")));
+   if(overlap!=Overlap.NONE){
+    // A hello before validation and publication must not be retained.
+    handle(hello(FULL+9));ok(replies.isEmpty()&&server.usingSocket());
+   }
+   String label=(route==Route.MAC_LAN?"/Volumes/Share/":handheld()?"/share/":"C:\\Test\\")+name;
+   send(choice(3,integer(0,2),node(1,1,new byte[]{0}),longInteger(2,DATA.length),string(3,""),string(4,label),string(5,"f")));
    ok(intField(receive(4),1)==0);
    chunk(tcp.getOutputStream(),hello.fields.get(4),0,0,DATA);
    chunk(tcp.getOutputStream(),hello.fields.get(4),0,DATA.length,new byte[0]);
@@ -499,9 +519,27 @@ final class LanInboxCheck implements ExpressInbox.Gate {
       return;
      }
     }
-    skipReceiptAck=scenario==Finish.LOST_AFTER_SEND;
+    skipReceiptAck=scenario==Finish.LOST_AFTER_SEND||overlap!=Overlap.NONE;
     Map<Integer,Object> ack=fields(receive(2).fields.get(1));
     ok(ack.get(1).equals(8L)&&fields((byte[])ack.get(2)).get(1).equals(42L));
+    if(overlap!=Overlap.NONE){
+     ok(saved&&!ended&&server.usingSocket()&&background.busy()==(direct!=null));
+     handle(logicalRequest(SynergyProtocol.SERVICE,48,new byte[]{42},FULL+1));
+     handle(logicalRequest(route==Route.MAC_LAN?SERVICE:MAC_SERVICE,48,new byte[]{42},FULL+4));
+     handle(logicalRequest(incomingService(),48,new byte[8192],FULL+7));
+     byte[] invalid=hello(FULL+8);invalid[3]^=1;handle(invalid);
+     handle(hello(FULL));
+     byte[] queued=hello(FULL+2);
+     handle(queued);handle(queued);Arrays.fill(queued,(byte)0);
+     handle(hello(FULL+3));
+     ok(replies.isEmpty()&&!ended&&server.usingSocket()&&(direct==null||direct.closures==0));
+     if(overlap==Overlap.REVOKED){
+      live=false;server.poll(this);finish();live=true;
+      ok(saved&&unconfirmed&&replies.isEmpty());return;
+     }
+     skipReceiptAck=false;sendPacket(82,next-1,new byte[0]);
+     if(overlap==Overlap.EXPIRED)server.poll(this,System.nanoTime()+5_000_000_000L);
+    }
     if(skipReceiptAck){ok(saved&&!ended);server.close();}
    }
    finish();ok(saved==correct&&unconfirmed==skipReceiptAck);
@@ -794,7 +832,75 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   ok(!server.usingSocket()&&screen.stops==1&&direct.closures==1);
   System.out.println("PASS: PC display authenticated control, simulated direct migration, real KCP/SDK, extension reply + confirm, release");
  }
+ private void repeatedLan(LyraAccountAuth pc)throws Exception{
+  ok(direct==null&&!background.busy());
+  authenticate(pc);
+  boolean mac=route==Route.MAC_LAN;
+  new SecureRandom().nextBytes(mediaKey);
+  int id=mac?469:12;
+  byte[] extension=mac?bytes(5,new byte[91]):new byte[0];
+  byte[] body=concat(number(1,id),number(2,1),number(3,childId),bytes(4,mediaKey),extension);
+  byte[] user=concat(number(1,2),text(2,mac?"com.xiaomi.hyperConnect":"pcmanager"),bytes(10,body));
+  handle(encryptedRequest(pc,128,user,incomingService(),childId));
+  accepted(pc);
+  byte[] reply=receivedPayload(nextReply(),pc);
+  ok(reply[2]==3&&replies.isEmpty()&&server.usingSocket());
+  handle(responseAck(pc,128,childId));
+  if(mac){
+   byte[] compact=channelFrame(2,concat(number(1,id),bytes(4,mediaKey),extension));
+   handle(sdkReply(pc,128,compact));
+   ok(Arrays.equals(reply,receivedPayload(nextReply(),pc))&&replies.isEmpty());
+  }
+  connectMedia(fields(Arrays.copyOfRange(reply,16,reply.length)));
+ }
+ // Only replace the sender sockets, credentials and per-transfer observations.
+ // Keep the same receiver, dispatcher, grant pool, directory and verified parent.
+ private static void repeated(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Route route,Overlap overlap)throws Exception{
+  DirectLoop first=route==Route.LAN||route==Route.MAC_LAN?null:new DirectLoop();
+  try(DatagramSocket original=first==null?null:first.carrier){
+   LanInboxCheck t=new LanInboxCheck(parent,first);
+   t.route=route;
+   t.mobile=route==Route.PHONE_DIRECT;
+   t.tablet=route==Route.TABLET_DIRECT;
+   try{
+    for(int round=0;round<2;round++){
+     t.overlap=round==0?overlap:Overlap.NONE;
+     if(round>0){
+      t.childId=FULL+2;t.preannounced=overlap==Overlap.NEXT;
+      if(first!=null){
+       t.direct.carrier.close();
+       t.direct=new DirectLoop();t.direct.owner=t;
+      }
+      t.udp.close();t.udp=new DatagramSocket(0,t.loop);t.udp.setSoTimeout(8);
+      t.sent=t.next=0;t.received.clear();
+      t.asked=t.saved=t.confirmed=t.ended=false;
+     }
+     LyraAccountAuth child=new LyraAccountAuth(InboxCheck.id(pc,pad));
+     try{
+      if(first!=null)t.migrate(child,true,round==1);else t.repeatedLan(child);
+      t.transfer(true);
+      ok(t.saved&&t.ended&&t.confirmed&&t.asked&&t.folder.list().length==0);
+      ok(t.unconfirmed==(t.overlap==Overlap.REVOKED));
+      if(t.replies.size()!=(t.overlap==Overlap.NEXT?1:0))
+       throw new AssertionError("wrong next hello count after "+route+" "+t.overlap+": "+t.replies.size());
+      ok(parent.ready()&&!t.server.usingSocket()&&!t.background.busy());
+      if(first!=null)ok(t.direct.joins==1&&t.direct.closures==1);
+      if(t.handheld())ok(Collections.frequency(t.stages,ExpressInbox.Stage.MOBILE_DIRECT_REQUEST)==round+1);
+      for(ExpressInbox.Stage stage:new ExpressInbox.Stage[]{ExpressInbox.Stage.VERIFIED,
+          ExpressInbox.Stage.ACCEPTED,ExpressInbox.Stage.DOWNLOAD_PUBLISHED})
+       ok(Collections.frequency(t.stages,stage)==round+1);
+     }finally{child.clear();}
+    }
+   }finally{
+    t.server.close();t.link.close();t.udp.close();
+    if(t.direct!=null)t.direct.carrier.close();
+    Files.delete(t.folder.toPath());
+   }
+  }
+  System.out.println("PASS: one parent, two loopback transfers, two SHA-256 readbacks, "+route+" "+overlap);
+ }
  static void run(LyraAccountAuth parent,KeyPair pc,KeyPair pad)throws Exception{
+  for(Route route:Route.values())for(Overlap o:Overlap.values())repeated(parent,pc,pad,route,o);
   DirectLoop wire=new DirectLoop();
   LanInboxCheck display=new LanInboxCheck(parent,wire);
   LyraAccountAuth computer=new LyraAccountAuth(InboxCheck.id(pc,pad));
@@ -814,7 +920,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   LanInboxCheck mac=new LanInboxCheck(parent);
   LyraAccountAuth macAuth=new LyraAccountAuth(InboxCheck.id(pc,pad));
   try{
-   String macService="com.xiaomi.hyperConnect:miLyraShareTransfer";
+   String macService=MAC_SERVICE;
    mac.handle(logicalRequest(macService,16,macAuth.accountFeature(),FULL));
    ok(logicalMessage(mac.nextReply()).type==5);
    mac.handle(authFrame(macAuth.start(),128,FULL));

@@ -99,6 +99,9 @@ public final class ExpressInbox implements AutoCloseable {
  /** Local publication and transport completion are separate facts. Even
   * a drained receipt is not proof of what the remote UI displayed. */
  public boolean receiptPending(){return saved&&!receiptDrained;}
+ // Only after publication and queuing the receipt can another file hello
+ // be retained during the transport drain. This grants no file access.
+ synchronized boolean awaitingReceiptAck(){return !stopped&&saved&&receiptQueued&&!receiptDrained;}
  private volatile String result="电脑互传已中断";
  private int serial=1;
  private long total,received;
