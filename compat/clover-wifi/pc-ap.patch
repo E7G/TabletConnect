@@ -83,7 +83,7 @@ diff --git a/wpa_supplicant/p2p_supplicant.c b/wpa_supplicant/p2p_supplicant.c
  	} else {
  		return -1;
  	}
-@@ -8892,6 +8898,57 @@
+@@ -8892,6 +8898,56 @@
  }
  
  
@@ -93,11 +93,11 @@ diff --git a/wpa_supplicant/p2p_supplicant.c b/wpa_supplicant/p2p_supplicant.c
 + * the AP dialect only. It is never an identity or authorization check.
 + * Require a fresh BSS matching this exact, ephemeral WPA2 invitation.
 + */
-+bool wpas_pc_ap_client(const struct wpa_ssid *ssid, const struct wpa_bss *bss)
++bool wpas_pc_ap_client(const struct wpa_ssid *ssid, struct wpa_bss *bss)
 +{
 +#if defined(CONFIG_XIAOMI_PC_WFD) && defined(CONFIG_CTRL_IFACE_AIDL)
 +	const u32 pc_wfd = 0x80ad1601;
-+	struct os_reltime now, updated;
++	struct os_reltime now;
 +	struct wpa_ie_data rsn;
 +	const u8 *ie;
 +
@@ -117,13 +117,12 @@ diff --git a/wpa_supplicant/p2p_supplicant.c b/wpa_supplicant/p2p_supplicant.c
 +	    (bss->caps & WLAN_CAPABILITY_IBSS) || is_6ghz_freq(bss->freq))
 +		return false;
 +
-+	updated = bss->last_update;
 +	ie = wpa_bss_get_vendor_ie(bss, pc_wfd);
 +	if (!ie)
 +		ie = wpa_bss_get_vendor_ie_beacon(bss, pc_wfd);
 +	if (!ie || ie[1] <= 4 || os_get_reltime(&now) < 0 ||
-+	    os_reltime_before(&now, &updated) ||
-+	    os_reltime_expired(&now, &updated, 5))
++	    os_reltime_before(&now, &bss->last_update) ||
++	    os_reltime_expired(&now, &bss->last_update, 5))
 +		return false;
 +
 +	ie = wpa_bss_get_ie(bss, WLAN_EID_RSN);
@@ -157,26 +156,29 @@ diff --git a/wpa_supplicant/p2p_supplicant.h b/wpa_supplicant/p2p_supplicant.h
  void wpas_p2p_stop_find(struct wpa_supplicant *wpa_s);
  int wpas_p2p_listen(struct wpa_supplicant *wpa_s, unsigned int timeout);
  int wpas_p2p_listen_start(struct wpa_supplicant *wpa_s, unsigned int timeout);
-+bool wpas_pc_ap_client(const struct wpa_ssid *ssid, const struct wpa_bss *bss);
++bool wpas_pc_ap_client(const struct wpa_ssid *ssid, struct wpa_bss *bss);
  int wpas_p2p_assoc_req_ie(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
  			  u8 *buf, size_t len, int p2p_group);
  void wpas_p2p_scan_ie(struct wpa_supplicant *wpa_s, struct wpabuf *ies);
 diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
 --- a/wpa_supplicant/wpa_supplicant.c
 +++ b/wpa_supplicant/wpa_supplicant.c
-@@ -3959,8 +3959,16 @@
+@@ -3959,8 +3959,19 @@
  		int res;
  		pos = wpa_ie + wpa_ie_len;
  		len = max_wpa_ie_len - wpa_ie_len;
 -		res = wpas_p2p_assoc_req_ie(wpa_s, bss, pos, len,
 -					    ssid->p2p_group);
++#if defined(CONFIG_XIAOMI_PC_WFD) && defined(CONFIG_CTRL_IFACE_AIDL)
 +		/* Use the existing WLAN AP builder for provisioned dual-mode PCs.
 +		 * Keep the group interface, P2P manager policy, RSN and key
 +		 * processing unchanged. Never redirect the primary STA. */
 +		if (wpas_pc_ap_client(ssid, bss)) {
 +			wpa_dbg(wpa_s, MSG_INFO, "P2P: provisioned PC AP mode");
 +			res = wpas_p2p_assoc_req_ie(wpa_s, bss, pos, len, 0);
-+		} else {
++		} else
++#endif
++		{
 +			res = wpas_p2p_assoc_req_ie(wpa_s, bss, pos, len,
 +						    ssid->p2p_group);
 +		}

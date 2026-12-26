@@ -31,6 +31,13 @@ for profile in default clover no-aidl; do
         -I. -Iwpa_supplicant -Isrc -Isrc/utils -Isrc/common
     echo "Testing $profile"
     cc "$@" -fsyntax-only wpa_supplicant/events.c wpa_supplicant/wpa_supplicant.c
+    cc "$@" -E wpa_supplicant/wpa_supplicant.c > caller.i
+    if grep -Fq 'P2P: provisioned PC AP mode' caller.i; then
+        test "$profile" = clover
+    else
+        test "$profile" != clover
+    fi
+    echo "PASS: association branch marker ($profile)"
     cc "$@" -Wl,--gc-sections "$here/decision.c" \
         wpa_supplicant/p2p_supplicant.c wpa_supplicant/bss.c \
         src/common/ieee802_11_common.c src/common/wpa_common.c \
