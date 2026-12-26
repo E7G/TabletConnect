@@ -38,7 +38,7 @@ private data class DeviceCard(
             fun lineAt(x:Float,end:Float,y:Float){
                 drawLine(ink,Offset(u*x,u*y),Offset(u*end,u*y),1.6f*u,StrokeCap.Round)
             }
-            if(type==4 || type==21){
+            if(type==4 || type==14 || type==21){
                 drawRoundRect(ink,Offset(3*u,4.5f*u),Size(20*u,14*u),CornerRadius(2*u),style=Stroke(1.6f*u))
                 lineAt(1.5f,24.5f,21.5f)
             }else{
@@ -68,7 +68,7 @@ private data class DeviceCard(
             view?.active==true -> "连接中"
             view!=null -> "已断开"
             saved[peer.id]?.startsWith(peer.type.toString()+":")==true -> if(auto)"等待重连" else "已记住"
-            peer.type in listOf(1,2,4,21) -> "附近设备"
+            peer.type in listOf(1,2,4,14,21) -> "附近设备"
             else -> "仅发现"
         }
         DeviceCard(peer.id,peer.name,peer.kind,peer.type,status,peer,known,online,
@@ -128,7 +128,7 @@ private data class DeviceCard(
                         val details:()->Unit={if(peer==null)manage=card.id else open(peer)}
                         Column(Modifier.weight(1f).fillMaxHeight().clip(shape)
                             .background(if(dark)Color(0xff182336) else Color.White.copy(alpha=.86f))
-                            .clickable(enabled=card.type in listOf(1,2,4,21),onClickLabel="设备详情",onClick=details)
+                            .clickable(enabled=card.type in listOf(1,2,4,14,21),onClickLabel="设备详情",onClick=details)
                             .padding(14.dp)){
                             Row(verticalAlignment=Alignment.CenterVertically) {
                                 DeviceMark(card.type,card.online)
@@ -178,7 +178,7 @@ private data class DeviceCard(
                                             else AutoLinks.setPaused(context,card.id,binding,false)
                                         }){Text("恢复连接")}
                                     }else TextButton(onClick=details){Text("管理设备")}
-                                }else if(card.type in listOf(1,2,4,21)) {
+                                }else if(card.type in listOf(1,2,4,14,21)) {
                                     val busy=PeerLinks.states[peer.id]?.active==true
                                     if(!busy) FilledTonalButton(onClick={connect(peer)}){
                                         Text(if(saved[peer.id]!=null)"重新连接" else "连接")

@@ -21,7 +21,7 @@ final class EndpointRules {
         switch (type) {
             case 1: return "手机";
             case 2: return "平板";
-            case 4: case 21: return "电脑";
+            case 4: case 14: case 21: return "电脑";
             default: return "其他设备";
         }
     }

@@ -24,7 +24,8 @@ public final class PeerSmoke {
            !ReconnectPolicy.fileDirectKey(2,shortId).equals("tablet_direct_"+shortId))
            throw new AssertionError("grant key compatibility");
         reject(()->ReconnectPolicy.fileDirectKey(4,shortId));
-        for (int type:new int[]{1,2,4,21}) {
+        reject(()->ReconnectPolicy.fileDirectKey(14,shortId));
+        for (int type:new int[]{1,2,4,14,21}) {
             String subject="CN="+DeviceCsr.commonName(uid,certDid,type);
             String full=PeerBinding.verify(subject,uid,type,shortId);
             String pin=type+":"+full;
@@ -113,6 +114,7 @@ public final class PeerSmoke {
         if(closeReply(end)==null || closeReply(closeReply(end))!=null || heartbeatResponse(end)!=null)
             throw new AssertionError("close / ACK mismatch");
         reject(()->DeviceCsr.create(uid,certDid,4,null,null));
+        reject(()->DeviceCsr.create(uid,certDid,14,null,null));
         System.out.println("PASS: phone, tablet, PC, OTHER_PC bindings; wrong type/account/device/reply refused; no PC CSR");
     }
 }

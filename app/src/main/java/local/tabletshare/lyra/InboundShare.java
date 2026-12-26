@@ -188,7 +188,7 @@ final class InboundShare implements AutoCloseable {
    return !(owner instanceof ExpressInbox.Gate)&&SynergyProtocol.SERVICE.equals(requested);
   return owner instanceof ExpressInbox.Gate &&
     ("com.miui.mishare.connectivity:miLyraShareTransfer".equals(requested)||
-     (!((ExpressInbox.Gate)owner).handheld()&&"pcmanager:miLyraShareTransfer".equals(requested)));
+     (!((ExpressInbox.Gate)owner).handheld()&&("pcmanager:miLyraShareTransfer".equals(requested)||"com.xiaomi.hyperConnect:miLyraShareTransfer".equals(requested))));
  }
  private boolean accepted,acked;
  private long deadline;
@@ -724,7 +724,26 @@ final class InboundShare implements AutoCloseable {
     step=e.reason;
     throw e;
    }finally{if(canonical!=null)Arrays.fill(canonical,(byte)0);}
-  }else openPort(packet);
+  }else{
+   byte[] normalized=null;
+   try{
+    normalized=SdkFileLane.directRequest(packet,full);
+    byte[] digest=java.security.MessageDigest.getInstance("SHA-256").digest(normalized);
+    if(profilePortHash!=null&&!java.security.MessageDigest.isEqual(profilePortHash,digest)){
+     check(media!=null&&inlineAccepted&&acked&&!rejectedDuplicate);
+     rejectedDuplicate=true;
+     stage("已忽略冲突端口重发，等待原数据通道");
+     return;
+    }
+    openPort(normalized);
+    profilePortHash=digest;
+   }catch(SdkFileLane.PortError conflict){
+    if(media==null||!inlineAccepted||!acked||profilePortHash==null||rejectedDuplicate||!stillActive()||
+       !pair.ready()||!SdkFileLane.PortError.SESSION_MISMATCH.equals(conflict.reason))throw conflict;
+    rejectedDuplicate=true;
+    stage("已忽略重复端口请求，等待原数据通道");
+   }finally{if(normalized!=null)Arrays.fill(normalized,(byte)0);}
+  }
  }
  private void openPort(byte[] packet)throws Exception{
   if(attached)step="端口授权状态";

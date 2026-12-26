@@ -178,7 +178,7 @@ public final class LyraChannel implements AutoCloseable {
       if(active.getSoTimeout()!=timeout)active.setSoTimeout(timeout);
      }
     }
-    if(opened && ("com.miui.mishare.connectivity:miLyraShareTransfer".equals(service)||"pcmanager:miLyraShareTransfer".equals(service)||ClipboardFile.supported(service)))listener.pollTransfer();
+    if(opened && ("com.miui.mishare.connectivity:miLyraShareTransfer".equals(service)||"pcmanager:miLyraShareTransfer".equals(service)||"com.xiaomi.hyperConnect:miLyraShareTransfer".equals(service)||ClipboardFile.supported(service)))listener.pollTransfer();
     if(closed)break;
     if(opened){byte[] next;while((next=outgoing.poll())!=null){
      if(media!=null)media.sendFrame(sdk.encode(next));

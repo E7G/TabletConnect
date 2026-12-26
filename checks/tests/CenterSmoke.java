@@ -27,8 +27,14 @@ public final class CenterSmoke {
      ticket.selectedBy(device)||ticket.selectedBy("")||reconnect.selectedBy(shortcut)||
      shortcut.contains(ticket.token())||shortcut.contains(device))throw new AssertionError("external selector isolation");
   if(!ticket.matches(ticket.token(),4,device) || ticket.matches(null,4,device) ||
-      ticket.matches(ticket.token(),21,device) || ticket.matches(ticket.token(),4,selected+"B".repeat(56)) ||
+      ticket.matches(ticket.token(),21,device) || ticket.matches(ticket.token(),14,device) ||
+      ticket.matches(ticket.token(),4,selected+"B".repeat(56)) ||
       reconnect.matches(ticket.token(),4,device)) throw new AssertionError("wrong PC selected");
+  PcSendRoute macTicket=new PcSendRoute(14,selected,device);
+  if(!macTicket.matches(macTicket.token(),14,device)||macTicket.matches(macTicket.token(),4,device))
+    throw new AssertionError("macOS session isolation");
+  macTicket.revoke();
+  if(macTicket.live()||macTicket.matches(macTicket.token(),14,device))throw new AssertionError("revoked macOS transfer");
   PcSendRoute tabletTicket=PcSendRoute.forHandheld(2,selected,device);
   if(!tabletTicket.matches(tabletTicket.token(),2,device)||tabletTicket.matches(tabletTicket.token(),4,device)||
      tabletTicket.matches(tabletTicket.token(),1,device)||tabletTicket.matches(tabletTicket.token(),2,selected+"B".repeat(56)))
@@ -136,6 +142,12 @@ public final class CenterSmoke {
     bytes(14,concat(text(1,"synergy"),text(2,"pcmanager"))));
   byte[] pcAck=concat(new byte[]{0},number(1,2),bytes(6,bytes(3,services)));
   if(!"键鼠、剪贴板".equals(LyraNetworking.computerServices(pcAck,4,pc,"123")))throw new AssertionError("advertisements");
+  byte[] macServices=concat(number(2,14),text(3,pc),
+    bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"com.xiaomi.hyperConnect"))),
+    bytes(14,concat(text(1,"universalClipboard"),text(2,"com.milink.service"))),
+    bytes(14,concat(text(1,"miLyraShare"),text(2,"unknown"))));
+  byte[] macAck=concat(new byte[]{0},number(1,2),bytes(6,bytes(3,macServices)));
+  if(!"互传、剪贴板".equals(LyraNetworking.computerServices(macAck,14,pc,"123")))throw new AssertionError("macOS advertisements");
   try{LyraNetworking.computerServices(pcAck,4,tablet,"123");throw new AssertionError("wrong PC");}catch(java.security.GeneralSecurityException expected){}
   if(!LyraNetworking.computerServices(pcAck,1,pc,"123").isEmpty())throw new AssertionError("phone");
   System.out.println("PASS: verified PC repeated service list, dedupe and package filter");

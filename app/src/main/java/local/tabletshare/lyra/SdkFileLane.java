@@ -67,7 +67,7 @@ final class SdkFileLane implements AutoCloseable {
    if(digest==null)return directRequest(packet,child);
    // The SDK identifier is optional uint64, not the authenticated logical
    // child's uint32. Even an explicit zero must be echoed, never inferred.
-   require(packet.length>=16&&packet.length<=112&&packet[0]==16&&packet[2]==2&&packet[3]==16&&
+   require(packet.length>=16&&packet.length<=512&&packet[0]==16&&packet[2]==2&&packet[3]==16&&
      (ByteBuffer.wrap(packet).getShort(4)&65535)==packet.length);
    byte[] canonical=verifiedPort(Arrays.copyOfRange(packet,16,packet.length),portId(child),true);
    if(digest!=null&&!java.security.MessageDigest.isEqual(digest,fingerprint(canonical))){
@@ -97,8 +97,8 @@ final class SdkFileLane implements AutoCloseable {
   if(!info.containsKey(10))return null;
   require(rows.size()==1&&rows.get(0)==info.get(10));
   byte[] raw=rows.get(0);
-  if(profile&&raw.length==0)return null; // no port; wait for the encrypted channel request
-  if(binding!=null&&raw.length<=96){
+  if(raw.length==0)return null; // no port; wait for the encrypted channel request
+  if(binding!=null&&raw.length<=512){
    Map<Integer,Object> attrs=fields(raw);
    Object lane=attrs.get(3);
    if(attrs.get(4) instanceof byte[])Arrays.fill((byte[])attrs.get(4),(byte)0);
@@ -109,12 +109,12 @@ final class SdkFileLane implements AutoCloseable {
     return null; // no socket, no reply until encrypted confirmation on the secondary
    }
   }
-  return verifiedPort(raw,full,false,binding!=null||profile);
+  return verifiedPort(raw,full,false,true);
  }
  // A migrated, authenticated child may repeat the compact PeerPortRequest
  // instead of the expanded variant. It must not change session or version.
  static byte[] directRequest(byte[] packet,long full)throws IOException{
-  require(packet.length>=16&&packet.length<=112&&packet[0]==16&&packet[2]==2&&packet[3]==16&&
+  require(packet.length>=16&&packet.length<=512&&packet[0]==16&&packet[2]==2&&packet[3]==16&&
       (ByteBuffer.wrap(packet).getShort(4)&65535)==packet.length);
   return verifiedPort(Arrays.copyOfRange(packet,16,packet.length),full,false,true);
  }
@@ -147,7 +147,7 @@ final class SdkFileLane implements AutoCloseable {
  private static byte[] verifiedPort(byte[] body,long full,boolean bound,boolean extensions)throws IOException{
   try{
    if(!bound&&(full<=0||full>0xffffffffL))throw new PortError("会话范围");
-   if(body.length>96)throw new PortError("端口请求长度");
+   if(body.length>512)throw new PortError("端口请求长度");
    Map<Integer,Object> f=fields(body);
    if(!(f.get(4) instanceof byte[]))throw new PortError("端口参数缺失");
    byte[] offered=(byte[])f.get(4);

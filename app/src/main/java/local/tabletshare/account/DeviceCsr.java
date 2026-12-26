@@ -16,7 +16,7 @@ public final class DeviceCsr {
   try{return Base64.getUrlEncoder().withoutPadding().encodeToString(MessageDigest.getInstance("SHA-256").digest(installationId.getBytes(StandardCharsets.UTF_8)));}catch(NoSuchAlgorithmException e){throw new IllegalStateException(e);}
  }
  public static String commonName(String uid,String certificateDid,int type)throws GeneralSecurityException{
-  if(uid==null||!uid.matches("[0-9]{1,32}")||certificateDid==null||!certificateDid.matches("[A-Za-z0-9_-]{8,128}")||(type!=1&&type!=2&&type!=4&&type!=21))throw new IllegalArgumentException("设备证书标识无效");
+  if(uid==null||!uid.matches("[0-9]{1,32}")||certificateDid==null||!certificateDid.matches("[A-Za-z0-9_-]{8,128}")||(type!=1&&type!=2&&type!=4&&type!=14&&type!=21))throw new IllegalArgumentException("设备证书标识无效");
   // Native GetCert3FromNetWork prepares these values before CryptoUtil.generateCsr:
   // b64url(SHA256(certificateDid + accountUid)), b64url(SHA256(installationId)), type.
   byte[] digest=MessageDigest.getInstance("SHA-256").digest((certificateDid+uid).getBytes(StandardCharsets.UTF_8));

@@ -14,7 +14,7 @@ public final class ClipboardFile {
  // Resolve the service from the pinned peer type, not a remote service name.
  public static String serviceFor(int type){
   switch(type){
-   case 1:case 2:return "com.milink.service:universalClipboard";
+   case 1:case 2:case 14:return "com.milink.service:universalClipboard";
    case 4:case 21:return "pcmanager:universalClipboard";
    default:throw new IllegalArgumentException("Unsupported clipboard peer type");
   }
@@ -51,7 +51,9 @@ public final class ClipboardFile {
    if(tag==repeated)check((k&7)==2);
    else check(seen.add(tag));
    if((k&7)==0)readVarint(body,pos);
-   else{
+   else if((k&7)==1||(k&7)==5){
+    int w=(k&7)==1?8:4;check(w<=body.length-pos[0]);pos[0]+=w;
+   }else{
     check((k&7)==2);
     long n=readVarint(body,pos);check(n>=0&&n<=body.length-pos[0]);pos[0]+=(int)n;
    }
@@ -132,7 +134,7 @@ public final class ClipboardFile {
   byte[] length=info.fields.get(0);check(length!=null&&length.length==8&&Integer.valueOf(4).equals(info.types.get(0)));
   long n=ByteBuffer.wrap(length).getLong();
   check(n==-1||n==meta.size);
-  if(info.fields.get(2)!=null&&info.fields.get(2).length!=0)check(meta.name.equals(ExpressInbox.utf(info.fields.get(2))));
+  if(info.fields.get(2)!=null&&info.fields.get(2).length!=0)check(ExpressInbox.sameBaseName(meta.name,ExpressInbox.utfBounded(info.fields.get(2),4096)));
   declared=n>=0;optionalEnd=false;
   phase=n==0?5:4;return event(2);
  }

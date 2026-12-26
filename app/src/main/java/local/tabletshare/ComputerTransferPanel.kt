@@ -21,7 +21,7 @@ import java.security.MessageDigest
 import java.util.UUID
 
 internal fun computerIdentity(context: Context,peer: LanDiscovery.Target,pin:String):PairingIdentity {
-    require(peer.type in listOf(1,2,4,21))
+    require(peer.type in listOf(1,2,4,14,21))
     val account=CredentialStore(context).load() ?: error("No account")
     return PairingIdentity(context,account,peer.id,peer.type).apply { requireFullId(pin) }
 }

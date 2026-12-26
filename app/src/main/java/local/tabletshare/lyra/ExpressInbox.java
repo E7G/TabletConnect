@@ -156,9 +156,18 @@ public final class ExpressInbox implements AutoCloseable {
  private static void check(boolean ok)throws IOException{if(!ok)throw new IOException("互传数据不完整或不匹配");}
  private void live()throws IOException{check(!stopped && gate.active()&&!Thread.currentThread().isInterrupted());}
  static String utf(Object obj)throws IOException{
-  check(obj instanceof byte[] && ((byte[])obj).length<=256);
+  return utfBounded(obj,256);
+ }
+ static String utfBounded(Object obj,int maxBytes)throws IOException{
+  check(obj instanceof byte[] && ((byte[])obj).length<=maxBytes);
   String s=StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap((byte[])obj)).toString();
   check(!s.isBlank()&&!s.matches("(?s).*[\\p{Cc}\\p{Cf}].*"));return s;
+ }
+ static boolean sameBaseName(String expectedName,String rawPathOrLabel){
+  int split=Math.max(rawPathOrLabel.lastIndexOf('\\'),rawPathOrLabel.lastIndexOf('/'));
+  String base=rawPathOrLabel.substring(split+1);
+  return java.text.Normalizer.normalize(expectedName,java.text.Normalizer.Form.NFC)
+      .equals(java.text.Normalizer.normalize(base,java.text.Normalizer.Form.NFC));
  }
  static List<Entry> manifest(byte[] body)throws IOException{
   List<Entry> entries=new ArrayList<>();int[] at={0};long total=0;
@@ -166,6 +175,7 @@ public final class ExpressInbox implements AutoCloseable {
   while(at[0]<body.length){
    long k=readVarint(body,at);int tag=(int)(k>>>3),wire=(int)(k&7);check(tag>0);
    if(wire==0){readVarint(body,at);continue;}
+   if(wire==1||wire==5){int w=wire==1?8:4;check(w<=body.length-at[0]);at[0]+=w;continue;}
    check(wire==2);long length=readVarint(body,at);check(length>=0&&length<=body.length-at[0]);
    int pos=at[0];at[0]+=(int)length;if(tag!=5)continue;
    Map<Integer,Object> f=fields(Arrays.copyOfRange(body,pos,at[0]));
@@ -301,11 +311,10 @@ public final class ExpressInbox implements AutoCloseable {
     phase="名称匹配";
     byte[] label=stream.fields.get(4);
     if(label!=null&&label.length!=0){
-     String display=utf(label);
-     // A PC may include the Windows directory in the display label.
+     String display=utfBounded(label,4096);
+     // A PC/Mac may include the directory path in the display label.
      // Never use the label or its path to create a file.
-     int split=display.lastIndexOf('\\');
-     check(file.name.equals(display.substring(split+1)));
+     check(sameBaseName(file.name,display));
     }
     phase="创建待发布下载项";
     try(OutputStream out=new BufferedOutputStream(pending.open(file),65536)){

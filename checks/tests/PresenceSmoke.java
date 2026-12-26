@@ -4,14 +4,23 @@ import java.util.Arrays;
 import static local.tabletshare.lyra.LyraProtocol.*;
 public final class PresenceSmoke {
  public static void main(String[] args) {
-  byte[] a=bytes(14,concat(text(1,"miLyraShare"),text(2,"com.miui.mishare.connectivity"),number(4,1)));
-  byte[] b=bytes(14,concat(text(1,"miLyraShare"),text(2,"pcmanager"),number(4,1)));
+  int tag=0x2356;
+  byte[] flags=new byte[]{0,0,0x23,0x56,30,0x40,0,1,3};
+  byte[] a=bytes(14,concat(text(1,"miLyraShare"),text(2,"com.miui.mishare.connectivity"),bytes(3,flags),number(4,1)));
+  byte[] b=bytes(14,concat(text(1,"miLyraShare"),text(2,"pcmanager"),bytes(3,flags),number(4,1)));
+  byte[] c=bytes(14,concat(text(1,"miLyraShare"),text(2,"com.xiaomi.hyperConnect"),bytes(3,flags),number(4,1)));
   if(LyraNetworking.shareServices(false).length!=0) throw new AssertionError("idle device visible");
-  if(!Arrays.equals(concat(a,b), LyraNetworking.shareServices(true))) throw new AssertionError("invalid active services");
+  if(!Arrays.equals(concat(a,b,c), LyraNetworking.shareServices(true,tag,false))) throw new AssertionError("invalid active services");
   if(LyraNetworking.shareServices(false).length!=0) throw new AssertionError("failed to withdraw");
-  byte[] transfer=bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"pcmanager"),number(4,1)));
-  if(!Arrays.equals(concat(a,b,transfer),LyraNetworking.shareServices(true,true))||
-     LyraNetworking.shareServices(false,true).length!=0)throw new AssertionError("active PC service gate");
+  byte[] transfer=concat(
+      bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"com.miui.mishare.connectivity"),number(4,1))),
+      bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"pcmanager"),number(4,1))),
+      bytes(14,concat(text(1,"miLyraShareTransfer"),text(2,"com.xiaomi.hyperConnect"),number(4,1))));
+  if(!Arrays.equals(concat(a,b,c,transfer),LyraNetworking.shareServices(true,tag,true))||
+     LyraNetworking.shareServices(false,tag,true).length!=0)throw new AssertionError("active PC service gate");
+  long v1=LyraNetworking.nextStateVersion(0L),v2=LyraNetworking.nextStateVersion(v1);
+  long v3=LyraNetworking.nextStateVersion(v2+500L);
+  if(v1<=0||v2<=v1||v3<=v2+500L||v3>Integer.MAX_VALUE)throw new AssertionError("state version monotonicity");
   byte[] packet=LyraProtocol.request("01020304","Test Pad",2,true);
   byte[] outer=(byte[])fields(Arrays.copyOfRange(packet,4,packet.length)).get(2);
   byte[] physical=(byte[])fields(outer).get(2);
