@@ -11,8 +11,8 @@ android {
         applicationId = "io.github.e7g.tabletconnect"
         minSdk = 34
         targetSdk = 37
-        versionCode = 89
-        versionName = "1.1.87"
+        versionCode = 90
+        versionName = "1.1.88"
     }
     buildTypes {
         getByName("release") {

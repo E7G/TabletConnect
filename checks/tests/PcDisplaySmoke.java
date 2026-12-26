@@ -10,7 +10,7 @@ import static local.tabletshare.lyra.WfdCheck.*;
 public final class PcDisplaySmoke implements PcProjection.Display {
     final List<byte[]> replies=new ArrayList<>();
     boolean active=true,extended;
-    int plays,stops,changes;
+    int plays,stops,changes,expectedHeight=1080;
     InetAddress local,peer;
     SynergyProtocol.Stream stream;
     public boolean active(){return active;}
@@ -28,7 +28,7 @@ public final class PcDisplaySmoke implements PcProjection.Display {
     public void resumeDisplay(){resumes++;}
     public void stopped(String reason){stops++;active=false;}
     public void play(InetAddress a,InetAddress b,int port,int w,int h){
-        ok(local.equals(a)&&peer.equals(b)&&port==7236&&w==1920&&h==1080);plays++;
+        ok(local.equals(a)&&peer.equals(b)&&port==7236&&w==1920&&h==expectedHeight);plays++;
     }
     PcDisplaySmoke()throws Exception{
         local=InetAddress.getByName("192.168.49.2");peer=InetAddress.getByName("192.168.49.1");
@@ -73,8 +73,46 @@ public final class PcDisplaySmoke implements PcProjection.Display {
         pc.stream.receive(ask);
         ok(pc.stops==1&&pc.replies.size()==2);
     }
+    static void splitConfirm(boolean extend,boolean stateFirst)throws Exception{
+        PcDisplaySmoke pc=new PcDisplaySmoke();
+        byte[] ask=frame(1,bytes(1,extend?number(2,1):new byte[0]));
+        byte[] size=frame(3,concat(number(1,1920),number(2,1080)));
+        byte[] resolution=frame(4,concat(number(1,4),number(3,1920),number(4,1080)));
+        byte[] port=frame(3,number(3,7236));
+        pc.stream.receive(ask);
+        pc.stream.receive(stateFirst?resolution:size);
+        ok(pc.plays==0&&pc.changes==0&&pc.resumes==0);
+        pc.stream.receive(port);
+        ok(pc.extended==extend&&pc.plays==1&&pc.changes==0);
+        pc.stream.receive(frame(5,new byte[0]));
+        pc.stream.receive(frame(3,concat(number(1,1280),number(2,720))));
+        ok(pc.changes==1&&pc.resumes==0);
+        pc.stream.receive(port);
+        ok(pc.plays==1&&pc.resumes==1&&pc.changes==1&&pc.stops==0);
+        try{pc.stream.receive(frame(3,number(3,7237)));throw new AssertionError("changed port");}
+        catch(IOException expected){ok(pc.plays==1&&pc.resumes==1);}
+    }
     public static void main(String[] args)throws Exception {
         control(true);control(false);
+        splitConfirm(true,false);splitConfirm(false,true);
+        PcDisplaySmoke fallback=new PcDisplaySmoke();
+        fallback.expectedHeight=1200;
+        fallback.stream.receive(frame(1,bytes(1,number(2,1))));
+        fallback.stream.receive(frame(3,number(3,7236)));
+        fallback.stream.receive(frame(3,concat(number(1,0),number(2,0),number(3,7236))));
+        ok(fallback.plays==1&&fallback.changes==0&&fallback.resumes==1);
+        reject(frame(3,number(1,1920)),true);
+        reject(frame(3,number(2,1080)),true);
+        reject(frame(3,concat(number(1,1920),number(3,7236))),true);
+        reject(frame(3,number(3,80)),true);
+        reject(frame(3,number(3,7236)),false);
+        PcDisplaySmoke revoked=new PcDisplaySmoke();
+        revoked.stream.receive(frame(1,bytes(1,number(2,1))));
+        revoked.stream.receive(frame(3,concat(number(1,1920),number(2,1080))));
+        revoked.active=false;
+        revoked.stream.receive(frame(3,number(3,7236)));
+        ok(revoked.plays==0&&revoked.changes==0);
+        System.out.println("PASS: split PC size / port, early resolution, repeated port, pinned resume and revoke");
         reject(confirm(7236),false);reject(confirm(0),true);reject(confirm(65536),true);
         reject(frame(1,bytes(1,number(2,2))),false);
         reject(frame(3,concat(number(1,5000),number(2,720),number(3,7236))),true);

@@ -76,19 +76,22 @@ public final class PcProjection {
             case 3: {
                 require(reply!=null);
                 int p=n(data,3,65535), w=n(data,1,4096), h=n(data,2,4096);
-                require(p>=1024);
-                if(w==0&&h==0){w=screen.width();h=screen.height();}
-                dimensions(w,h);
-                if(port!=0){
-                    // A graphics-mode change may repeat SourceConfirm instead
-                    // of StateChange. Never let it retarget the RTSP socket.
-                    require(p==port);
+                // SourceConfirm may update the picture size separately from
+                // the RTSP port. A size alone cannot open or reopen a socket.
+                boolean endpoint=data.containsKey(3);
+                if(endpoint)require(p>=1024&&(port==0||p==port));
+                if(w!=0||h!=0){
+                    dimensions(w,h);
                     changeSize(w,h);
+                }
+                if(!endpoint)break;
+                if(port!=0){
                     screen.resumeDisplay();
                     break;
                 }
-                port=p;width=w;height=h;
-                if(screen.active())screen.play(local,peer,p,w,h);
+                if(width==0)changeSize(screen.width(),screen.height());
+                port=p;
+                if(screen.active())screen.play(local,peer,p,width,height);
                 break;
             }
             case 4: {
@@ -103,7 +106,6 @@ public final class PcProjection {
                 }else if(state==4){
                     int w=n(data,3,4096),h=n(data,4,4096);
                     dimensions(w,h);
-                    require(port>0);
                     changeSize(w,h);
                 }
                 break;
@@ -119,7 +121,7 @@ public final class PcProjection {
     private void changeSize(int w,int h){
         if(w==width&&h==height)return;
         width=w;height=h;
-        screen.resize(w,h);
+        if(port!=0)screen.resize(w,h);
     }
     static byte[] exit(){return LyraDesktopProtocol.frame(53,bytes(4,number(1,2)));}
 }

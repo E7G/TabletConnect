@@ -771,7 +771,8 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   byte[] reply=wrapper.fields.get(0);
   ok(screen.extended&&screen.plays==0&&Arrays.equals(reply,PcDisplaySmoke.frame(2,
       concat(number(1,1920),number(2,1200),number(3,84),number(4,1200)))));
-  send(PcDisplaySmoke.confirm(7236));
+  send(PcDisplaySmoke.frame(3,concat(number(1,1920),number(2,1080))));
+  send(PcDisplaySmoke.frame(3,number(3,7236)));
   long until=System.nanoTime()+2000000000L;
   while(screen.plays==0&&System.nanoTime()<until)server.poll(screen);
   ok(screen.plays==1&&!asked&&!saved);
