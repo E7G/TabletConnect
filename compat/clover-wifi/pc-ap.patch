@@ -1,0 +1,185 @@
+diff --git a/wpa_supplicant/Android.bp b/wpa_supplicant/Android.bp
+--- a/wpa_supplicant/Android.bp
++++ b/wpa_supplicant/Android.bp
+@@ -1539,9 +1539,11 @@
+         "board_wpa_supplicant_private_lib",
+     ],
+     bool_variables: [
++        "tabletconnect_pc_ap",
+         "wifi_hidl_unified_supplicant_service_rc_entry",
+     ],
+     properties: [
++        "cflags",
+         "init_rc",
+         "static_libs",
+     ],
+@@ -1587,6 +1589,9 @@
+         board_wpa_supplicant_private_lib: {
+             static_libs: ["%s"],
+         },
++        tabletconnect_pc_ap: {
++            cflags: ["-DCONFIG_XIAOMI_PC_WFD"],
++        },
+         // init_rc: wpa_supplicant only
+         wifi_hidl_unified_supplicant_service_rc_entry: {
+             init_rc: ["aidl/android.hardware.wifi.supplicant-service.rc"],
+diff --git a/wpa_supplicant/config_ssid.h b/wpa_supplicant/config_ssid.h
+--- a/wpa_supplicant/config_ssid.h
++++ b/wpa_supplicant/config_ssid.h
+@@ -1343,6 +1343,9 @@
+ 	 * sae_password_id_change - Whether to use changing SAE password IDs
+ 	 */
+ 	bool sae_password_id_change;
++
++	/* Runtime only. Never parsed, serialized or used for persistent groups. */
++	bool provisioned_pc_client;
+ };
+ 
+ #endif /* CONFIG_SSID_H */
+diff --git a/wpa_supplicant/events.c b/wpa_supplicant/events.c
+--- a/wpa_supplicant/events.c
++++ b/wpa_supplicant/events.c
+@@ -1484,7 +1484,8 @@
+ #ifdef CONFIG_P2P
+ 	if (ssid->p2p_group &&
+ 	    !wpa_bss_get_vendor_ie(bss, P2P_IE_VENDOR_TYPE) &&
+-	    !wpa_bss_get_vendor_ie_beacon(bss, P2P_IE_VENDOR_TYPE)) {
++	    !wpa_bss_get_vendor_ie_beacon(bss, P2P_IE_VENDOR_TYPE) &&
++	    !wpas_pc_ap_client(ssid, bss)) {
+ 		if (debug_print)
+ 			wpa_dbg(wpa_s, MSG_DEBUG, "   skip - no P2P IE seen");
+ 		return false;
+diff --git a/wpa_supplicant/p2p_supplicant.c b/wpa_supplicant/p2p_supplicant.c
+--- a/wpa_supplicant/p2p_supplicant.c
++++ b/wpa_supplicant/p2p_supplicant.c
+@@ -8193,7 +8193,7 @@
+ 				 struct wpa_ssid *params, int addr_allocated,
+ 				 int freq, int force_scan, int retry_limit,
+ 				 const u8 *go_bssid, bool p2p2, const u8 *pmkid,
+-				 const u8 *pmk, size_t pmk_len)
++				 const u8 *pmk, size_t pmk_len, bool join)
+ {
+ 	struct os_reltime now;
+ 	struct wpa_ssid *ssid;
+@@ -8240,6 +8240,11 @@
+ 	os_memcpy(ssid->ssid, params->ssid, params->ssid_len);
+ 	ssid->ssid_len = params->ssid_len;
+ 	ssid->p2p_group = 1;
++	/* AIDL joinGroup() supplies a temporary, already provisioned R1
++	 * network. A WPS, persistent, GO or R2 connection is not that case. */
++	ssid->provisioned_pc_client = join && !p2p2 && params->temporary &&
++		params->p2p_group && !params->p2p_persistent_group &&
++		params->psk_set && params->passphrase && !params->pbss;
+ 	ssid->export_keys = 1;
+ 	if (params->psk_set) {
+ 		os_memcpy(ssid->psk, params->psk, 32);
+@@ -8415,7 +8420,8 @@
+ 
+ 		return wpas_start_p2p_client(wpa_s, ssid, addr_allocated, freq,
+ 					     force_scan, retry_limit, go_bssid,
+-					     wpa_s->p2p2, pmkid, pmk, pmk_len);
++					     wpa_s->p2p2, pmkid, pmk, pmk_len,
++					     join);
+ 	} else {
+ 		return -1;
+ 	}
+@@ -8892,6 +8898,57 @@
+ }
+ 
+ 
++/*
++ * Xiaomi PC dual-mode group: the owner advertises an AP for provisioned
++ * clients in addition to its Wi-Fi Direct service. The vendor IE selects
++ * the AP dialect only. It is never an identity or authorization check.
++ * Require a fresh BSS matching this exact, ephemeral WPA2 invitation.
++ */
++bool wpas_pc_ap_client(const struct wpa_ssid *ssid, const struct wpa_bss *bss)
++{
++#if defined(CONFIG_XIAOMI_PC_WFD) && defined(CONFIG_CTRL_IFACE_AIDL)
++	const u32 pc_wfd = 0x80ad1601;
++	struct os_reltime now, updated;
++	struct wpa_ie_data rsn;
++	const u8 *ie;
++
++	if (!ssid || !ssid->provisioned_pc_client || !ssid->temporary ||
++	    !ssid->p2p_group || ssid->p2p_persistent_group ||
++	    ssid->mode != WPAS_MODE_INFRA || !ssid->psk_set ||
++	    ssid->key_mgmt != WPA_KEY_MGMT_PSK || ssid->proto != WPA_PROTO_RSN ||
++	    ssid->pairwise_cipher != WPA_CIPHER_CCMP ||
++	    ssid->group_cipher != WPA_CIPHER_CCMP ||
++	    !ssid->ssid || ssid->ssid_len < 9 || ssid->ssid_len > SSID_MAX_LEN ||
++	    os_memcmp(ssid->ssid, "DIRECT-", 7) != 0 || !bss ||
++	    bss->ssid_len != ssid->ssid_len ||
++	    os_memcmp(ssid->ssid, bss->ssid, ssid->ssid_len) != 0 ||
++	    (ssid->bssid_set && !ether_addr_equal(ssid->bssid, bss->bssid)) ||
++	    !(bss->caps & WLAN_CAPABILITY_ESS) ||
++	    !(bss->caps & WLAN_CAPABILITY_PRIVACY) ||
++	    (bss->caps & WLAN_CAPABILITY_IBSS) || is_6ghz_freq(bss->freq))
++		return false;
++
++	updated = bss->last_update;
++	ie = wpa_bss_get_vendor_ie(bss, pc_wfd);
++	if (!ie)
++		ie = wpa_bss_get_vendor_ie_beacon(bss, pc_wfd);
++	if (!ie || ie[1] <= 4 || os_get_reltime(&now) < 0 ||
++	    os_reltime_before(&now, &updated) ||
++	    os_reltime_expired(&now, &updated, 5))
++		return false;
++
++	ie = wpa_bss_get_ie(bss, WLAN_EID_RSN);
++	return ie && wpa_parse_wpa_ie_rsn(ie, 2 + ie[1], &rsn) == 0 &&
++		rsn.has_group && rsn.has_pairwise &&
++		rsn.group_cipher == WPA_CIPHER_CCMP &&
++		rsn.pairwise_cipher == WPA_CIPHER_CCMP &&
++		rsn.key_mgmt == WPA_KEY_MGMT_PSK;
++#else
++	return false;
++#endif
++}
++
++
+ int wpas_p2p_assoc_req_ie(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
+ 			  u8 *buf, size_t len, int p2p_group)
+ {
+diff --git a/wpa_supplicant/p2p_supplicant.h b/wpa_supplicant/p2p_supplicant.h
+--- a/wpa_supplicant/p2p_supplicant.h
++++ b/wpa_supplicant/p2p_supplicant.h
+@@ -9,6 +9,8 @@
+ #ifndef P2P_SUPPLICANT_H
+ #define P2P_SUPPLICANT_H
+ 
++struct wpa_bss;
++struct wpa_ssid;
+ enum p2p_wps_method;
+ struct p2p_go_neg_results;
+ enum p2p_send_action_result;
+@@ -85,6 +87,7 @@
+ void wpas_p2p_stop_find(struct wpa_supplicant *wpa_s);
+ int wpas_p2p_listen(struct wpa_supplicant *wpa_s, unsigned int timeout);
+ int wpas_p2p_listen_start(struct wpa_supplicant *wpa_s, unsigned int timeout);
++bool wpas_pc_ap_client(const struct wpa_ssid *ssid, const struct wpa_bss *bss);
+ int wpas_p2p_assoc_req_ie(struct wpa_supplicant *wpa_s, struct wpa_bss *bss,
+ 			  u8 *buf, size_t len, int p2p_group);
+ void wpas_p2p_scan_ie(struct wpa_supplicant *wpa_s, struct wpabuf *ies);
+diff --git a/wpa_supplicant/wpa_supplicant.c b/wpa_supplicant/wpa_supplicant.c
+--- a/wpa_supplicant/wpa_supplicant.c
++++ b/wpa_supplicant/wpa_supplicant.c
+@@ -3959,8 +3959,16 @@
+ 		int res;
+ 		pos = wpa_ie + wpa_ie_len;
+ 		len = max_wpa_ie_len - wpa_ie_len;
+-		res = wpas_p2p_assoc_req_ie(wpa_s, bss, pos, len,
+-					    ssid->p2p_group);
++		/* Use the existing WLAN AP builder for provisioned dual-mode PCs.
++		 * Keep the group interface, P2P manager policy, RSN and key
++		 * processing unchanged. Never redirect the primary STA. */
++		if (wpas_pc_ap_client(ssid, bss)) {
++			wpa_dbg(wpa_s, MSG_INFO, "P2P: provisioned PC AP mode");
++			res = wpas_p2p_assoc_req_ie(wpa_s, bss, pos, len, 0);
++		} else {
++			res = wpas_p2p_assoc_req_ie(wpa_s, bss, pos, len,
++						    ssid->p2p_group);
++		}
+ 		if (res >= 0)
+ 			wpa_ie_len += res;
+ 	}

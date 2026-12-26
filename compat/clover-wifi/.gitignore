@@ -1,0 +1,14 @@
+*
+!.gitignore
+!.gitattributes
+!README.md
+!LICENSE.BSD
+!LICENSE.Apache-2.0
+!check.sh
+!decision.c
+!pc-ap.patch
+!pack.py
+!test_pack.py
+!customize.sh
+!module.prop
+!clover.mk
