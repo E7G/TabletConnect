@@ -46,6 +46,7 @@ internal class PcDirect(private val app: Context,
     private var inFlight=false
     private var requested=false
     private var groupName:String?=null
+    private var invitedOwner:Inet4Address?=null
     private var ownSearch=false
     private var searchPending=false
     private var searching=false
@@ -185,6 +186,7 @@ internal class PcDirect(private val app: Context,
     private fun connect(m:WifiP2pManager,c:WifiP2pManager.Channel,offer:DirectUpgrade.Offer,config:WifiP2pConfig){
         if(!valid()||channel!==c||requested||inFlight)return
         groupName=offer.ssid
+        invitedOwner=offer.owner
         if(Build.VERSION.SDK_INT>=36)watcher=watch(m)
         inFlight=true
         try{
@@ -273,15 +275,49 @@ internal class PcDirect(private val app: Context,
             override fun onSuccess(){Log.i("TabletDirect","release accepted");checkRemoved()}
             override fun onFailure(reason:Int){Log.w("TabletDirect","release status $reason");done()}
         }
+        // CANCEL_CONNECT and REMOVE_GROUP apply to different framework states.
+        // A failed cancellation can mean our invitation just completed. Recheck
+        // the owner and the current group once, never retry a removal.
+        var removalSent=false
+        fun removeIfOurs(g:WifiP2pGroup?){
+            if(channel!==c || removalSent)return
+            if(!permitted(app) || g==null || !ours(g))return done()
+            removalSent=true
+            m.removeGroup(c,end)
+        }
+        val cancel=object:WifiP2pManager.ActionListener{
+            private var answered=false
+            override fun onSuccess(){
+                if(answered || channel!==c)return
+                answered=true
+                end.onSuccess()
+            }
+            override fun onFailure(reason:Int){
+                if(answered || channel!==c)return
+                answered=true
+                if(!permitted(app) || invitedOwner==null)return done()
+                runCatching{
+                    m.requestConnectionInfo(c){info->
+                        if(channel!==c || removalSent)return@requestConnectionInfo
+                        if(!permitted(app) || info==null || !info.groupFormed ||
+                            info.isGroupOwner || info.groupOwnerAddress!=invitedOwner){
+                            done()
+                        }else runCatching{
+                            m.requestGroupInfo(c){g->runCatching{removeIfOurs(g)}.onFailure{done()}}
+                        }.onFailure{done()}
+                    }
+                }.onFailure{done()}
+            }
+        }
         main.postDelayed({done()},3000)
         runCatching{
             m.requestGroupInfo(c){ g ->
                 if(channel!==c)return@requestGroupInfo
                 runCatching {
                     when {
-                        g==null && address==null -> m.cancelConnect(c,end)
-                        g!=null&&ours(g) -> m.removeGroup(c,end)
-                        else -> done()
+                        !permitted(app) -> done()
+                        g==null && address==null -> m.cancelConnect(c,cancel)
+                        else -> removeIfOurs(g)
                     }
                 }.onFailure{done()}
             }

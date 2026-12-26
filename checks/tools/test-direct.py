@@ -77,7 +77,10 @@ public class WifiP2pGroup {
 }
 """,
 "android.net.wifi.p2p.WifiP2pInfo": """
-public class WifiP2pInfo {public boolean groupFormed;}
+public class WifiP2pInfo {
+ public boolean groupFormed,isGroupOwner;
+ public java.net.InetAddress groupOwnerAddress;
+}
 """,
 "android.net.wifi.p2p.WifiP2pConfig": """
 public class WifiP2pConfig {
@@ -95,7 +98,9 @@ import android.os.Looper;
 public class WifiP2pManager {
  public int connects,removals,cancels,closes,listeners;
  public WifiP2pGroup group;
- public ActionListener pending,removal;
+ public ActionListener pending,removal,cancellation;
+ public boolean deferCancel;
+ public final WifiP2pInfo info=new WifiP2pInfo();
  public interface WifiP2pListener {}
  public interface ChannelListener {void onChannelDisconnected();}
  public interface ActionListener {void onSuccess();void onFailure(int r);}
@@ -106,10 +111,12 @@ public class WifiP2pManager {
  public void registerWifiP2pListener(java.util.concurrent.Executor e,WifiP2pListener cb){listeners++;}
  public void unregisterWifiP2pListener(WifiP2pListener cb){listeners--;}
  public void requestGroupInfo(Channel c,GroupInfoListener cb){cb.onGroupInfoAvailable(group);}
- public void requestConnectionInfo(Channel c,ConnectionInfoListener cb){cb.onConnectionInfoAvailable(new WifiP2pInfo());}
+ public void requestConnectionInfo(Channel c,ConnectionInfoListener cb){cb.onConnectionInfoAvailable(info);}
  public void connect(Channel c,WifiP2pConfig config,ActionListener cb){connects++;pending=cb;}
  public void removeGroup(Channel c,ActionListener cb){removals++;removal=cb;}
- public void cancelConnect(Channel c,ActionListener cb){cancels++;cb.onSuccess();}
+ public void cancelConnect(Channel c,ActionListener cb){
+  cancels++;cancellation=cb;if(!deferCancel)cb.onSuccess();
+ }
 }
 """,
 "local.tabletshare.lyra.DirectReplay": """
@@ -122,13 +129,46 @@ public class DirectReplay {
  static Context c=new Context();
  static WifiP2pManager m=c.manager;
  static final String name="DIRECT-xyFixture";
+ static java.net.Inet4Address owner;
  static PcDirect join(){
   PcDirect link=new PcDirect(c,null,s->Unit.INSTANCE,()->true);
-  link.begin(new DirectUpgrade.Offer(name,"fixture-only",null,0,new byte[0]));
+  link.begin(new DirectUpgrade.Offer(name,"fixture-only",owner,0,new byte[0]));
   advance(0);return link;
  }
  static void check(boolean ok){if(!ok)throw new AssertionError();}
- public static void main(String[] args){
+ static void cancelRace(int scenario)throws Exception{
+  int before=m.removals,started=m.connects,cancelled=m.cancels,closed=m.closes;
+  m.deferCancel=true;
+  PcDirect joining=join();check(m.connects==started+1);
+  joining.close();m.pending.onSuccess();advance(0);
+  check(m.cancels==cancelled+1&&m.closes==closed);
+  WifiP2pManager.ActionListener reply=m.cancellation;
+  // The first group query saw nothing, then a group formed before CANCEL_CONNECT.
+  m.group=new WifiP2pGroup(scenario==1?"DIRECT-xyUnrelated":name);
+  m.info.groupFormed=scenario!=2;
+  m.info.isGroupOwner=scenario==3;
+  m.info.groupOwnerAddress=scenario==4?java.net.InetAddress.getByName("127.0.0.2"):owner;
+  if(scenario==5)c.grant=false;
+  if(scenario==6)advance(3100);
+  if(scenario==7)reply.onSuccess();else reply.onFailure(2);
+  reply.onFailure(2);advance(0);
+  if(scenario==0){
+   if(m.removals!=before+1||m.closes!=closed)
+    throw new AssertionError("cancel lost race: matching group not released exactly once");
+   PcDirect next=join();advance(100);check(m.connects==started+1);
+   m.removal.onSuccess();advance(150);check(m.connects==started+1);
+   m.group=null;m.info.groupFormed=false;advance(160);
+   check(m.connects==started+2&&m.closes==closed+1&&next.failure()==null);
+   reply.onFailure(2);next.close();m.pending.onFailure(2);advance(0);
+   check(m.removals==before+1&&m.closes==closed+2);
+  }else{
+   advance(3200);check(m.removals==before&&m.closes==closed+1);
+  }
+  c.grant=true;m.group=null;m.info.groupFormed=m.info.isGroupOwner=false;
+  check(m.listeners==0&&m.cancels==cancelled+1);
+ }
+ public static void main(String[] args)throws Exception{
+  owner=(java.net.Inet4Address)java.net.InetAddress.getByAddress(new byte[]{127,0,0,1});
   int api=android.os.Build.VERSION.SDK_INT=Integer.parseInt(args[0]);
   PcDirect a=join();check(m.connects==1&&m.listeners==(api>=36?1:0));
   PcDirect busy=join();check(busy.failure()!=null&&m.connects==1);
@@ -168,8 +208,9 @@ public class DirectReplay {
   check(m.connects==6&&m.removals==2&&m.closes==7);
   recovered.close();m.pending.onFailure(2);advance(12000);
   check(m.closes==8&&m.listeners==0&&m.removals==2&&m.cancels==1);
+  for(int scenario=0;scenario<8;scenario++)cancelRace(scenario);
   System.out.println("PASS PcDirect simulated API "+api+": busy, late success, single removal, "+
-    "delayed disappearance, foreign group, revocation, timeout, stale callbacks, clean handoff");
+    "delayed disappearance, foreign group, revocation, timeout, stale callbacks, cancel race, clean handoff");
  }
 }
 """
