@@ -28,7 +28,16 @@ internal object FindPad {
         private set
     fun available(c:Context):Boolean {
         val nm=c.getSystemService(NotificationManager::class.java)
-        return nm.areNotificationsEnabled() && nm.getNotificationChannel(CHANNEL)?.importance!=NotificationManager.IMPORTANCE_NONE
+        // Create the channel before checking it. Android can deliver a
+        // background locate request before start() has ever opened the UI.
+        if(Build.VERSION.SDK_INT>=26 && nm.getNotificationChannel(CHANNEL)==null)
+            nm.createNotificationChannel(NotificationChannel(CHANNEL,"响铃查找",NotificationManager.IMPORTANCE_LOW))
+        val permission = Build.VERSION.SDK_INT < 33 ||
+            c.checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        return permission && nm.areNotificationsEnabled() &&
+            (nm.getNotificationChannel(CHANNEL)?.importance ?: NotificationManager.IMPORTANCE_LOW) !=
+                NotificationManager.IMPORTANCE_NONE
     }
     fun stopIf(action:String?){if(action!=null&&action==stopAction)stop()}
     fun release(owner:Any){if(session===owner)stop()}
@@ -64,7 +73,6 @@ internal object FindPad {
             return CenterChannel.DENIED
         }
         return try{
-            nm.createNotificationChannel(NotificationChannel(CHANNEL,"响铃查找",NotificationManager.IMPORTANCE_LOW))
             if(!available(c)||!authorized())return CenterChannel.DENIED
             val action=STOP+java.util.UUID.randomUUID()
             val exit=PendingIntent.getService(c,NOTE,Intent(c,PeerLinkService::class.java).setAction(action),

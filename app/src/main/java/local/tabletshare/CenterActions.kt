@@ -16,28 +16,30 @@ import local.tabletshare.lyra.*
 
 internal object CenterPanelState {
     private data class Sample(val charge:DevicePower,val expires:Long)
-    private val samples=mutableStateMapOf<LanDiscovery.Target,Sample>()
-    private val declines=mutableStateMapOf<LanDiscovery.Target,Int>()
+    // Discovery creates a new Target object on every scan. Keep samples by
+    // certified ID so Pad4 and Pad5 cannot overwrite or hide each other.
+    private val samples=mutableStateMapOf<String,Sample>()
+    private val declines=mutableStateMapOf<String,Int>()
     fun declined(t:LanDiscovery.Target,status:Int){
-        if(PeerLinks.pinned(t)!=null)declines[t]=status
+        if(PeerLinks.pinned(t)!=null)declines[t.id]=status
     }
-    fun refusal(t:LanDiscovery.Target)=declines[t]
-    val clients=mutableMapOf<LanDiscovery.Target,CenterDuplex>()
-    fun remove(t:LanDiscovery.Target){ samples.remove(t);clients.remove(t);declines.remove(t) }
+    fun refusal(t:LanDiscovery.Target)=declines[t.id]
+    val clients=mutableMapOf<String,CenterDuplex>()
+    fun remove(t:LanDiscovery.Target){ samples.remove(t.id);clients.remove(t.id);declines.remove(t.id) }
     fun record(t:LanDiscovery.Target,percent:Int,plug:Int){
         if(PeerLinks.pinned(t)!=null && percent in 0..100 && plug in 0..15){
-            declines.remove(t)
+            declines.remove(t.id)
             // MiLink sends EXTRA_PLUGGED, not BATTERY_STATUS_CHARGING/FULL.
-            samples[t]=Sample(DevicePower(percent,null,plugged=plug),SystemClock.elapsedRealtime()+90000)
+            samples[t.id]=Sample(DevicePower(percent,null,plugged=plug),SystemClock.elapsedRealtime()+90000)
         }
     }
     @Composable fun power(t:LanDiscovery.Target):DevicePower?{
-        val sample=samples[t]?:return null
+        val sample=samples[t.id]?:return null
         LaunchedEffect(t,sample){
             delay((sample.expires-SystemClock.elapsedRealtime()).coerceAtLeast(0))
             // A sample can expire while a live channel still owns the only
             // profile slot. Only an unbind may remove that active client.
-            if(samples[t]===sample)samples.remove(t)
+            if(samples[t.id]===sample)samples.remove(t.id)
         }
         return sample.charge.takeIf{SystemClock.elapsedRealtime()<sample.expires}
     }
@@ -51,7 +53,7 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
         try{
             runInterruptible(Dispatchers.IO){shared.get(8,java.util.concurrent.TimeUnit.SECONDS)}
         }finally{shared.cancel(false)}
-    }else CenterPanelState.clients[t]?.takeIf{it.usable()}?.request(method)?:runInterruptible(Dispatchers.IO){
+    }else CenterPanelState.clients[t.id]?.takeIf{it.usable()}?.request(method)?:runInterruptible(Dispatchers.IO){
         fun active()=TextSync.channels[t.id]===parent && parent.lanEndpoint()!=null &&
             AutoLinks.centerBound(c,t,pin)
         check(active())

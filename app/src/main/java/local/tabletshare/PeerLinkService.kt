@@ -510,12 +510,19 @@ class PeerLinkService : Service() {
                         override fun center()=if(s.synced.get()&&!s.revoked)centerGate else null
                         private var centerPublished=false
                         private var centerScheduled=false
+                        private var lastCenterAttempt=0L
                         private fun ensurePower(){
                             if(target.type!=1||centerScheduled||mobilePresence?.centerAvailable()!=true||
                                 !centerGate.active())return
+                            val now=SystemClock.elapsedRealtime()
+                            // Do not continuously evict Pad5's native profile.
+                            // One background probe is enough; manual refresh is
+                            // still a separate explicit one-shot request.
+                            if(now-lastCenterAttempt<900000L)return
                             val parent=s.link.get()?:return
                             val full=own.verifiedPeer()
                             val service=mobilePresence
+                            lastCenterAttempt=now
                             centerScheduled=true
                             android.util.Log.i("TabletCenter","PHONE_SERVICE_MATCH")
                             scope.launch {
@@ -527,7 +534,7 @@ class PeerLinkService : Service() {
                                     delay(1500)
                                     if(!current()||centerGate.hasInbound())return@worker
                                     val client=CenterDuplex(centerGate,::current)
-                                    CenterPanelState.clients[target]=client
+                                    CenterPanelState.clients[target.id]=client
                                     try{
                                         client.run(applicationContext,target,full,parent)
                                     }catch(e:CancellationException){throw e}
@@ -543,7 +550,10 @@ class PeerLinkService : Service() {
                                         is java.io.IOException -> "PHONE_CHANNEL_IO_END"
                                         else -> "PHONE_CHANNEL_ENDED"
                                     })}
-                                    finally{CenterPanelState.clients.remove(target,client)}
+                                    finally{
+                                        CenterPanelState.clients.remove(target.id,client)
+                                        centerScheduled=false
+                                    }
                                 }
                             }
                         }

@@ -157,7 +157,7 @@ public final class CenterChannel implements LyraChannel.Receiver {
   if(method==STATUS)return new byte[]{3,0,3};
   if(method!=START&&method!=STOP)throw new IllegalArgumentException();
   return LyraProtocol.concat(new byte[]{3,0,(byte)method},
-      ("Android/TabletConnect/"+now).getBytes(StandardCharsets.UTF_8));
+      ("Xiaomi/MI PAD 4/"+now).getBytes(StandardCharsets.UTF_8));
  }
  public static int response(int method,byte[] body){
   if(body==null)return -1;

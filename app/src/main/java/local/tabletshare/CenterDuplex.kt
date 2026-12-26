@@ -63,18 +63,25 @@ internal class CenterDuplex(private val gate:CenterChannel,private val grant:()-
         }
     }
     override fun received(data:ByteArray){
+        var releaseAfterPower=false
         try{
             check(usable())
             val task=pending.get()
             val now=SystemClock.elapsedRealtime()
             if(task!=null&&task.sent&&now<task.expires&&CenterChannel.response(task.method,data)>=0)
                 task.result.complete(data.clone())
+            // The phone exposes one shared device-profile slot. A background
+            // battery read must release it as soon as the response arrives.
+            releaseAfterPower = CenterChannel.response(CenterChannel.POWER,data) >= 0
             val reply=exchange.receive(data,now,System.currentTimeMillis())
             if(reply!=null&&usable()){
                 link.send(reply)
                 Log.i("TabletCenter",if(reply[0].toInt()==5)"PHONE_POWER_REPLIED" else "PHONE_FIND_REPLIED")
             }
-        }finally{data.fill(0)}
+        }finally{
+            data.fill(0)
+            if(releaseAfterPower) runCatching { link.close() }
+        }
     }
     suspend fun run(c:Context,target:LanDiscovery.Target,full:String,parent:LyraChannel){
         try{
