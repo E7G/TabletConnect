@@ -68,7 +68,7 @@ internal object QuickReceive {
     // state and the authenticated parent again on the worker thread.
     fun pcAuto(context:Context,peer:LanDiscovery.Target):Boolean {
         val full=PeerLinks.pinned(peer)?:return false
-        return enabled(context)&&PeerLinks.route(peer)!=null&&PcDirect.permitted(context)&&
+        return enabled(context)&&PeerLinks.route(peer)!=null&&PcDirect.capabilities(context)!=0&&
             AutoLinks.rememberedComputer(context,peer.id,peer.type,full)
     }
     fun set(context: Context,value: Boolean) {

@@ -14,6 +14,15 @@ public final class ReconnectPolicy {
     public static boolean eligible(boolean enabled, String id, String binding, String pause) {
         return enabled && valid(id,binding) && !binding.equals(pause);
     }
+    // A saved identity may advertise hardware on the initial LAN handshake.
+    // A direct child always needs a verified identity on the current session.
+    public static boolean computerRadio(boolean enabled, String id, int type, String initialPin,
+            String verified, boolean synced, boolean current, String binding, String pause, boolean child) {
+        if ((type != 4 && type != 14 && type != 21) || !eligible(enabled,id,binding,pause)) return false;
+        if (initialPin != null && !binding.equals(type + ":" + initialPin)) return false;
+        if (verified != null && !binding.equals(type + ":" + verified)) return false;
+        return synced ? current && verified != null : !child && initialPin != null;
+    }
     // Keep the existing phone key across upgrades. Never use that grant for
     // a tablet (or a different certificate with the same discovery prefix).
     public static String fileDirectKey(int type, String id) {

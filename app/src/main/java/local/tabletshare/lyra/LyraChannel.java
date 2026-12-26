@@ -69,6 +69,8 @@ public final class LyraChannel implements AutoCloseable {
   default boolean relaySdk(){return false;}
   default boolean syncOverLan(){return false;}
   default int wifiCapabilities(){return 0;}
+  // Advertising Wi-Fi hardware in a LAN hello is not a grant to migrate.
+  default int directCapabilities(){return 0;}
   default int wlanChannel(InetAddress local){return 0;}
   default Receiver receiver(){return null;}
   default CenterChannel center(){return null;}
@@ -462,6 +464,8 @@ public final class LyraChannel implements AutoCloseable {
   final ByteArrayOutputStream backlog=new ByteArrayOutputStream();
   Secondary(Inet4Address addr,DirectUpgrade.Offer group,Sink sink)throws IOException{
    offer=group;
+   int radio=listener.directCapabilities();
+   if(radio==0)throw new IOException("当前连接未获准使用临时直连");
    DatagramSocket socket=new DatagramSocket(new InetSocketAddress(addr,0));
    try{
     socket.connect(new InetSocketAddress(group.owner,group.port));socket.setSoTimeout(1);
@@ -480,7 +484,7 @@ public final class LyraChannel implements AutoCloseable {
      }
      backlog.reset();backlog.write(data,off,data.length-off);
     };
-    send(LyraProtocol.request(installationId,deviceName,2,true,listener.wifiCapabilities(),true));
+    send(LyraProtocol.request(installationId,deviceName,2,true,radio,true));
    }catch(IOException|RuntimeException e){socket.close();throw e;}
   }
   public byte[] introduction(int wlanChannel,int groupChannel){

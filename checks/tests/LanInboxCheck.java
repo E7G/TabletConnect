@@ -208,6 +208,9 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   LyraChannel.Listener listener=new LyraChannel.Listener(){
    public void state(String s){} public void opened(){} public void received(byte[] b){throw new AssertionError();}
    public int wifiCapabilities(){return direct==null?0:DirectUpgrade.clientCapabilities(true);}
+   public int directCapabilities(){
+    return live&&direct!=null&&direct.joins==1&&direct.closures==0?wifiCapabilities():0;
+   }
    public int wlanChannel(InetAddress local){ok(local.equals(loop));return direct==null?0:44;}
   };
   link=new LyraChannel("00150323",new byte[0],listener,parent,"fixture","Test Pad");

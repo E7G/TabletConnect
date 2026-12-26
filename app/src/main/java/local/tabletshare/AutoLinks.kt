@@ -20,6 +20,12 @@ internal object AutoLinks {
         if(type!=4&&type!=14&&type!=21)return false
         return remembered(c,id,type,full)
     }
+    fun computerRadio(c:Context,id:String,type:Int,initial:String?,verified:String?,
+                      synced:Boolean,current:Boolean,child:Boolean):Boolean {
+        val records=prefs(c)
+        return ReconnectPolicy.computerRadio(records.getBoolean("enabled",true),id,type,
+            initial,verified,synced,current,records.getString(id,null),records.getString("paused_"+id,null),child)
+    }
     private fun remembered(c:Context,id:String,type:Int,full:String):Boolean {
         val binding="$type:$full"
         val records=prefs(c)

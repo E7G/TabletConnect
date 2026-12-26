@@ -473,6 +473,12 @@ class PeerLinkService : Service() {
                     // Only the *current* verified channel is eligible. Its child
                     // must separately prove possession of the parent's key.
                     val handheld=target.type==1 || target.type==2
+                    fun pcRadio(child:Boolean):Boolean {
+                        if(!pc||s.revoked)return false
+                        val link=s.link.get()?:return false
+                        return AutoLinks.computerRadio(applicationContext,id,target.type,s.pin,
+                            own.verifiedPeer(),s.synced.get(),TextSync.channels[id]===link,child)
+                    }
                     fun handheldDirect()=handheld && !s.revoked && s.synced.get() &&
                         AutoLinks.handheldDirect(applicationContext,id,target.type,own.verifiedPeer())
                     val automatic=QuickReceive.gate(applicationContext, type=target.type, trustedDirect={
@@ -564,12 +570,18 @@ class PeerLinkService : Service() {
                             }
                         }
                         override fun syncOverLan()=pc || target.type==2 || target.type==1
-                        override fun wifiCapabilities()=if((pc && s.pin!=null && !s.revoked) ||
+                        override fun wifiCapabilities()=if(pcRadio(false) ||
                             (handheld && !s.revoked && QuickReceive.enabled(applicationContext) &&
                                 (handheldDirect() || (!s.synced.get() && s.pin?.let{AutoLinks.handheldDirect(applicationContext,id,target.type,it)}==true))))
                             PcDirect.capabilities(applicationContext) else 0
+                        override fun directCapabilities():Int {
+                            val link=s.link.get()?:return 0
+                            if(s.revoked||!s.synced.get()||TextSync.channels[id]!==link||link.lanEndpoint()==null)return 0
+                            if(!pcRadio(true)&&!(handheldDirect()&&QuickReceive.enabled(applicationContext)))return 0
+                            return PcDirect.capabilities(applicationContext)
+                        }
                         override fun wlanChannel(local:java.net.InetAddress):Int {
-                            if(s.revoked || (!(pc&&s.pin!=null)&&!handheldDirect()))return 0
+                            if(s.revoked || (!pcRadio(true)&&!handheldDirect()))return 0
                             val wlan=wifi ?: return 0
                             return runCatching {
                                 // Report the interface used by this authenticated LAN peer,
@@ -601,6 +613,8 @@ class PeerLinkService : Service() {
                         private var published = false
                         private var keysPublished = false
                         private var handheldFast=false
+                        private var pcFast=false
+                        private var pcCheckAt=0L
                         private var announced: ByteArray? = null
                         private fun continuousText() = (pc || target.type==2) && s.synced.get() &&
                             PcTextSync.live(id,s.link.get()) && power.isInteractive && !lock.isDeviceLocked &&
@@ -621,6 +635,10 @@ class PeerLinkService : Service() {
                                 if(s.synced.get() && (on||keys)) s.link.get()?.lanEndpoint() else null,keys,fast,centerOn)
                             val nextFast=handheld&&fast
                             s.link.get()!!.send(outgoing)
+                            if(pc){
+                                pcFast=fast
+                                pcCheckAt=SystemClock.elapsedRealtime()+5000
+                            }
                             if(nextFast!=handheldFast){
                                 val peer=if(target.type==2)"TABLET" else "PHONE"
                                 android.util.Log.i("TabletInbox",peer+(if(nextFast)"_DIRECT_READY" else "_LAN_ONLY"))
@@ -638,12 +656,19 @@ class PeerLinkService : Service() {
                         }
                         override fun updateServices() {
                             if (!s.synced.get()) return
+                            // Wait for the main thread to publish the full binding
+                            // and this exact channel before the first PC update.
+                            if(pc && (s.revoked || s.link.get()!==TextSync.channels[id]))return
                             ensurePower()
                             val owner=receiver()
                             val live = owner is ExpressInbox.Gate || owner===combined
                             val keys = owner is SynergyProtocol.Invitation || owner===combined
                             val refresh=mobilePresence?.refresh(SystemClock.elapsedRealtime(),live)==true
-                            val changed=handheld && handheldFast!=(live && automatic.directEnabled() && wifiCapabilities()!=0)
+                            val now=SystemClock.elapsedRealtime()
+                            val changed=if(pc && now>=pcCheckAt){
+                                pcCheckAt=now+5000
+                                pcFast!=(wifiCapabilities()!=0)
+                            }else handheld && handheldFast!=(live && automatic.directEnabled() && wifiCapabilities()!=0)
                             if (centerPublished!=centerGate.active() || live != published || keys != keysPublished ||
                                 clipboardAvailable() != clipEnabled || refresh || changed) {
                                 announce(live,keys)
@@ -700,8 +725,8 @@ class PeerLinkService : Service() {
                                 scope.launch {
                                     if (sessions[id] === s && !s.revoked && PeerLinks.states[id]?.active == true) {
                                         PeerLinks.verified(target,own.verifiedPeer())
-                                        TextSync.channels[id] = s.link.get()!!
                                         AutoLinks.remember(this@PeerLinkService,target,own.verifiedPeer())
+                                        TextSync.channels[id] = s.link.get()!!
                                         s.wantsReminders=(pc||target.type==2) && AutoLinks.fileReminders(this@PeerLinkService,id,
                                             target.type.toString()+":"+own.verifiedPeer())
                                         s.actions=pc&&AutoLinks.showPcActions(this@PeerLinkService,id,own.verifiedPeer())
