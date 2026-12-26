@@ -55,6 +55,7 @@ $Tests = @('local.tabletshare.lyra.RelaySmoke','local.tabletshare.lyra.TextSyncS
     'local.tabletshare.ShareDeviceProfileSmoke',
     'local.tabletshare.lyra.DesktopProtocolSmoke',
     'local.tabletshare.lyra.PcDisplaySmoke',
+    'local.tabletshare.lyra.RadioTurnSmoke',
     'local.tabletshare.lyra.DesktopFeaturesSmoke',
     'local.tabletshare.lyra.LyraExpressSmoke',
     'local.tabletshare.lyra.GlobalHidSmoke',

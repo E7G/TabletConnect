@@ -18,7 +18,6 @@ import local.tabletshare.lyra.DirectUpgrade
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.util.concurrent.atomic.AtomicBoolean
 
 /** FAST by default. A foreground, one-use owner selection may instead request
  * standard group provisioning. Never change STA or remove a pre-existing group. */
@@ -27,6 +26,7 @@ internal class PcDirect(private val app: Context,
     private val report:(String)->Unit,
     private val live: () -> Boolean) : DirectUpgrade.Join {
     companion object {
+        private val radio=DirectUpgrade.Radio()
         const val permission = Manifest.permission.NEARBY_WIFI_DEVICES
         fun permitted(c: Context) = c.checkSelfPermission(permission)==PackageManager.PERMISSION_GRANTED
         fun capabilities(c: Context): Int {
@@ -38,7 +38,7 @@ internal class PcDirect(private val app: Context,
     }
     private val main=Handler(Looper.getMainLooper())
     private val manager=app.getSystemService(WifiP2pManager::class.java)
-    private val closed=AtomicBoolean()
+    private val turn=radio.ticket()
     @Volatile private var stoppedReason:String?=null
     @Volatile private var address:Inet4Address?=null
     @Volatile private var operatingChannel=0
@@ -70,7 +70,7 @@ internal class PcDirect(private val app: Context,
             AutoCloseable{m.unregisterWifiP2pListener(listener)}
         }.getOrNull()
     }
-    private fun valid()=!closed.get() && stoppedReason==null && live() && permitted(app)
+    private fun valid()=!turn.closed() && stoppedReason==null && live() && permitted(app)
     private fun fail(reason:String) {
         if(stoppedReason==null)stoppedReason=reason
         Log.w("TabletDirect",reason)
@@ -80,9 +80,23 @@ internal class PcDirect(private val app: Context,
         try { block() }catch(_:Exception){fail("system rejected direct request")}
     }
     override fun begin(offer:DirectUpgrade.Offer){
-        main.post { safe {
+        main.post { acquire(offer) }
+    }
+    private fun acquire(offer:DirectUpgrade.Offer){
+        safe {
+            // Only wait for our own teardown. Never queue behind a live user,
+            // and re-check the authenticated session and permission on every turn.
+            when(turn.claim(SystemClock.elapsedRealtime())){
+                DirectUpgrade.Radio.Decision.WAIT -> {
+                    main.postDelayed({ acquire(offer) },50)
+                    return@safe
+                }
+                DirectUpgrade.Radio.Decision.BUSY -> return@safe fail("临时直连正在使用或尚未释放")
+                DirectUpgrade.Radio.Decision.START -> Unit
+                else -> return@safe
+            }
             val m=manager ?: return@safe fail("no p2p manager")
-            val c=m.initialize(app,main.looper){if(!closed.get())fail("p2p service disconnected")}
+            val c=m.initialize(app,main.looper){if(!turn.closed())fail("p2p service disconnected")}
                 ?: return@safe fail("no p2p channel")
             channel=c
             m.requestGroupInfo(c) { group -> safe checkGroup@{
@@ -95,7 +109,7 @@ internal class PcDirect(private val app: Context,
                     }else findOwner(m,c,offer,choice)
                 }}
             }}
-        }}
+        }
     }
     private fun stopSearch(m:WifiP2pManager,c:WifiP2pManager.Channel){
         searching=false
@@ -154,14 +168,15 @@ internal class PcDirect(private val app: Context,
             try{
                 m.discoverPeers(c,object:WifiP2pManager.ActionListener{
                     override fun onSuccess(){
+                        if(channel!==c)return
                         searchPending=false
                         ownSearch=true
                         if(!valid() || !searching || channel!==c)stopSearch(m,c) else checkPeers()
-                        if(closed.get())release(c)
+                        if(turn.closed())release(c)
                     }
                     override fun onFailure(reason:Int){
                         searchPending=false
-                        if(closed.get())release(c) else fail("系统无法查找直连组（$reason）")
+                        if(turn.closed())release(c) else fail("系统无法查找直连组（$reason）")
                     }
                 })
             }catch(e:Exception){searchPending=false;throw e}
@@ -175,14 +190,15 @@ internal class PcDirect(private val app: Context,
         try{
             m.connect(c,config,object:WifiP2pManager.ActionListener{
                 override fun onSuccess(){
+                    if(channel!==c)return
                     inFlight=false
                     requested=true
-                    if(closed.get())release(c) else observe(m,c,offer)
+                    if(turn.closed())release(c) else observe(m,c,offer)
                 }
                 override fun onFailure(reason:Int){
                     inFlight=false
                     fail("系统未受理直连请求（$reason）")
-                    if(closed.get())release(c)
+                    if(turn.closed())release(c)
                 }
             })
         }catch(e:Exception){inFlight=false;throw e}
@@ -222,23 +238,39 @@ internal class PcDirect(private val app: Context,
         return address
     }
     override fun close(){
-        if(closed.compareAndSet(false,true))main.post {
+        if(turn.close())main.post {
             watcher?.let { runCatching{it.close()} };watcher=null
-            channel?.let{release(it)}
+            channel?.let{release(it)} ?: turn.finish()
         }
     }
     private fun release(c:WifiP2pManager.Channel){
+        if(channel!==c)return
         val m=manager
         fun done(){
-            if(channel===c){channel=null;runCatching{c.close()}}
+            if(channel===c){channel=null;runCatching{c.close()};turn.finish()}
         }
         // If the framework has not replied to our connect command, keep its
         // own callback alive so an accepted late request is still released.
         if(m!=null)stopSearch(m,c)
         if(inFlight||searchPending){main.postDelayed({if((inFlight||searchPending)&&channel===c)done()},10000);return}
+        if(!turn.startRemoval())return
         if(!requested || m==null || !permitted(app))return done()
+        // Android may report command success before the old group disappears.
+        // Observe only: never issue a second removal, even on timeout.
+        fun checkRemoved(){
+            if(channel!==c)return
+            if(!permitted(app))return done()
+            runCatching {
+                m.requestGroupInfo(c){g->
+                    if(channel===c){
+                        if(g==null || !ours(g))done()
+                        else main.postDelayed({checkRemoved()},100)
+                    }
+                }
+            }.onFailure{done()}
+        }
         val end=object:WifiP2pManager.ActionListener{
-            override fun onSuccess(){Log.i("TabletDirect","released");done()}
+            override fun onSuccess(){Log.i("TabletDirect","release accepted");checkRemoved()}
             override fun onFailure(reason:Int){Log.w("TabletDirect","release status $reason");done()}
         }
         main.postDelayed({done()},3000)

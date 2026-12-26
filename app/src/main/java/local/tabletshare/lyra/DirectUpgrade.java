@@ -52,6 +52,49 @@ public final class DirectUpgrade {
   default String failure(){return null;}
   @Override void close();
  }
+ /** Process-wide P2P ownership, distinct from per-service authorization.
+  * A service lease can end before Android acknowledges group removal.
+  * Never let a stale callback or a timed-out waiter free another turn. */
+ public static final class Radio {
+  public enum Decision { START, WAIT, BUSY, STOP }
+  private Turn owner;
+  public Turn ticket(){return new Turn();}
+  public final class Turn {
+   private volatile boolean closed;
+   private boolean started,removing;
+   private Turn draining;
+   private long until;
+   private Turn(){}
+   public boolean closed(){return closed;}
+   public Decision claim(long now){
+    synchronized(Radio.this){
+     if(closed||started)return Decision.STOP;
+     if(draining!=null && (now>=until || (owner!=null && owner!=draining)))
+      return Decision.BUSY;
+     if(owner==null){owner=this;started=true;draining=null;return Decision.START;}
+     if(!owner.closed)return Decision.BUSY;
+     if(draining==null){draining=owner;until=now+3500;}
+     return Decision.WAIT;
+    }
+   }
+   public boolean close(){
+    synchronized(Radio.this){
+     if(closed)return false;
+     closed=true;draining=null;return true;
+    }
+   }
+   // A late connect success and the posted close may both request cleanup.
+   public boolean startRemoval(){
+    synchronized(Radio.this){
+     if(owner!=this||!closed||removing)return false;
+     removing=true;return true;
+    }
+   }
+   public void finish(){
+    synchronized(Radio.this){if(owner==this && closed)owner=null;}
+   }
+  }
+ }
  /** One temporary radio group for all background sessions. This holds no
   * credentials and cannot create a group until an authenticated offer arrives. */
  public static final class Background {
