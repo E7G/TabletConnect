@@ -10,4 +10,6 @@ TabletConnect contributors · 2026 · 本项目为经修改的独立 Android 应
 
 相对上游，本版改用 Material 3 和独立包名，调整了同账号连接、传输、媒体兼容路径、输入设备协同与权限管理，加入模拟测试。开源版采用通用名称和自绘矢量预设图标，替换私用配置及测试数据，不含上游字标或第三方应用位图。上游文档用于署名和溯源，并非当前应用的实际依赖清单。
 
+独立的 [clover Wi-Fi 兼容源码](compat/clover-wifi/README.md) 不参与 APK 构建，包含针对 LineageOS wpa_supplicant 的修改；上游署名、BSD-3-Clause 与 Apache-2.0 条款见该目录。
+
 项目未获小米或其他品牌背书。厂商系统服务、账号、商标及专有运行库的相关权利不随本项目授权。

@@ -28,7 +28,9 @@
 | 电脑扩展屏 / 镜像（实验性） | 接收小米电脑管家发送的电脑画面 | 需要对端提供投屏入口和临时 Wi-Fi Direct。真实 Windows 第二屏和镜像待验收 |
 | 设备电量与响铃查找 | 同步电量和接电状态；允许指定设备查找平板，可在本机停止 | 需对端支持。接电不代表正在充电；响铃最长 20 秒，不改系统音量 |
 
-本项目基于 [HyperConnectivity](https://github.com/MartianJ666/HyperConnectivity) 适配，参考 [HyperClix](https://github.com/ZeroFormStudio/HyperClix) 的协议实现。**不是小米官方应用，也不是完整的澎湃 OS 系统服务移植。** 开源版不附带原厂媒体库、系统应用、系统补丁或预置账号，尚未完成独立包的全链路真机验收。具体功能取决于对端的小米互联服务版本、系统权限和硬件支持。
+**小米平板 4（clover）直连兼容**：若电脑发起临时直连时系统拒绝关联，参见[可选 Wi-Fi 兼容补丁](compat/clover-wifi/README.md)。推荐由 ROM 维护者编译集成，不需要用户安装 KernelSU 模块。正常直连或只用局域网时无需此补丁。
+
+本项目基于 [HyperConnectivity](https://github.com/MartianJ666/HyperConnectivity) 适配，参考 [HyperClix](https://github.com/ZeroFormStudio/HyperClix) 的协议实现。**不是小米官方应用，也不是完整的澎湃 OS 系统服务移植。** APK 不附带原厂媒体库、系统应用、系统补丁或预置账号，尚未完成独立包的全链路真机验收。具体功能取决于对端的小米互联服务版本、系统权限和硬件支持。
 
 ### 用平板接收电脑画面
 

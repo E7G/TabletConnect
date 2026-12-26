@@ -1,0 +1,6 @@
+id=clover_pc_ap
+name=TabletConnect - Clover PC Wi-Fi compatibility
+version=1.1-local
+versionCode=2
+author=TabletConnect contributors
+description=Experimental clover build only. Disable and reboot before changing ROMs. Not a general Wi-Fi booster.
