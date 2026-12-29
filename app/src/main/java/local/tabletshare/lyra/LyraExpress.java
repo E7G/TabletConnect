@@ -137,15 +137,27 @@ final class LyraExpress implements AutoCloseable {
  // The PC may return just a protobuf tag. Only the exact two-byte
  // form is valid without a body, and only on the single-use authenticated
  // channel where the matching request has been sent. Never infer a tag.
+ static final class Declined extends IOException {
+  Declined(){super("对端未接受文件邀请");}
+ }
  static final class PcReplies {
+  static final int OTHER=-1, MORE=0;
+  private final ExpressInbox.Control control=new ExpressInbox.Control();
   private int pending=0;
   private boolean accepted=false,done=false;
   void sent(int request)throws IOException{
    if(pending!=0 || done || request!=(accepted?7:1))throw new IOException("文件请求顺序异常");
    pending=request+1;
   }
-  int accept(byte[] data)throws IOException {
-   if(pending==0 || data==null || data.length<2)throw new IOException("没有匹配的电脑请求");
+  // RTM delivers a complete Express event, not necessarily a complete
+  // protobuf. A first segment can itself look like a compact success.
+  int accept(Frame event)throws IOException {
+   if(event.branch==2 && pending==0)throw new IOException("没有匹配的电脑请求");
+   Frame complete=control.accept(event);
+   if(complete==null)return MORE;
+   if(complete.branch!=2)return OTHER;
+   byte[] data=complete.fields.get(1);
+   if(data.length<2)throw new IOException("电脑回应不完整");
    try {
     Map<Integer,Object> env=LyraProtocol.fields(data);
     if(!Long.valueOf(pending).equals(env.get(1)))throw new IOException("电脑取消、拒绝或回应不匹配");
@@ -153,7 +165,11 @@ final class LyraExpress implements AutoCloseable {
      if(!(env.get(2) instanceof byte[]))throw new IOException("电脑回执缺少请求体");
      Map<Integer,Object> body=LyraProtocol.fields((byte[])env.get(2));
      requireRequestId(body,pending==2?1:2);
-     if(pending==2 && !Long.valueOf(0).equals(body.getOrDefault(3,0L)))throw new IOException("电脑拒收");
+     if(pending==2){
+      Object reason=body.getOrDefault(3,0L);
+      if(!(reason instanceof Long))throw new IOException("文件邀请回应格式错误");
+      if((Long)reason!=0)throw new Declined();
+     }
     }
     int kind=pending;pending=0;
     if(kind==2)accepted=true;else done=true;

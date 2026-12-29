@@ -18,6 +18,34 @@ public final class CommitWindowCheck {
         ok(m.saved(true).contains("回执送达状态未知")&&!m.saved(false).contains("未知"));
         ok(new TransferMeter(0,0).sample(0,0).contains("0 B"));
         ok(TransferMeter.size(16*1024*mib).equals("16.0 GiB"));
+        for(int count:new int[]{1,4,256}){
+            for(long size:new long[]{0,1,88,128*mib,16L*1024*mib}){
+                TransferMeter.Sending out=new TransferMeter.Sending(count,size,5);
+                ok(out.percent()==-1&&out.status().contains("准备"));
+                out.invited();ok(out.status().contains("等待对端确认"));
+                ok(out.streamConfirmed(count+1).isEmpty()&&out.percent()==-1);
+                if(size>0){
+                    out.update(size-1,1000);
+                    int expected=(int)((size-1)*100/size);
+                    ok(out.percent()==expected&&out.percent()<100);
+                    String mid=out.status();
+                    out.invited();ok(out.status().equals(mid));
+                    ok(out.update(size+1,1001).isEmpty()&&out.status().equals(mid));
+                    ok(out.update(-1,1002).isEmpty()&&out.status().equals(mid));
+                }
+                out.update(size,1500);
+                ok(out.percent()==-1&&!out.status().contains("完成"));
+                for(int i=1;i<=count;i++){
+                    ok(!out.streamConfirmed(i).isEmpty()&&out.percent()==-1);
+                    ok(out.streamConfirmed(i).isEmpty());
+                    ok(!out.status().contains("发送完成"));
+                }
+                String wait=out.status();
+                out.invited();
+                ok(out.update(size,1600).isEmpty()&&wait.equals(out.status())&&wait.contains("等待整批回执"));
+            }
+        }
+        System.out.println("PASS: outbound notification meter 15 batches incl empty, 16 GiB, 256 streams, stale and duplicate callbacks");
         TransferMeter.Sending send=new TransferMeter.Sending(4,128*mib+1152,0);
         ok(send.update(128,40).contains("1/4"));
         ok(send.streamConfirmed(2).isEmpty());

@@ -4,6 +4,15 @@ package local.tabletshare
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.background
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -36,11 +45,15 @@ internal class PcReceiveChoice private constructor(
 /** Choosing a source does not advertise nearby or subscribe to the clipboard.
  * Only a tap on a specific verified source starts a file-only grant. */
 @Composable internal fun ReceiveSourceDialog(dismiss: () -> Unit, nearby: () -> Unit,
-    initial: PcReceiveChoice? = null) {
+    mobile:(LanDiscovery.Target)->Unit,fromReminder:Boolean,initial: PcReceiveChoice? = null) {
+    var tab by remember { mutableIntStateOf(if(fromReminder)1 else 0) }
+    val handheld=PeerLinks.states.values.mapNotNull{ state->
+        state.target.takeIf{ state.online && (it.type==1||it.type==2) && PeerLinks.shareRoute(it)!=null }
+    }.sortedBy{it.name}
     val context = LocalContext.current
     val clipboardPeers = PeerLinks.states.values.mapNotNull { state ->
         state.target.takeIf {
-            state.online && PeerLinks.fileClipboardRoute(it) != null &&
+            state.online && PeerLinks.clipboardRoute(it) != null &&
                 TextSync.channels[it.id]?.lanEndpoint() != null
         }
     }.sortedWith(compareByDescending<local.tabletshare.lyra.LanDiscovery.Target> { it.id in PeerLinks.reminders }.thenBy { it.name })
@@ -65,7 +78,8 @@ internal class PcReceiveChoice private constructor(
             !ok -> "未授权附近的设备，未开启直连接收。"
             selected==null || !selected.current() -> "电脑连接已变，请重新选择。"
             else -> {
-                if(TextSync.current==null && PeerLinks.lanInbox==null && PeerLinks.synergy==null)
+                if(TextSync.current==null && PeerLinks.lanInbox==null && PeerLinks.synergy==null &&
+                    !PeerLinks.receiving && !QuickReceive.manualBlocked())
                     selected.channel.close()
                 "已授权，电脑同步后请查看自动收件状态。"
             }
@@ -74,7 +88,7 @@ internal class PcReceiveChoice private constructor(
     fun native(pc:PcReceiveChoice) {
         when{
             !pc.current() -> note="电脑连接已变，请重新选择"
-            QuickReceive.stopIntent()!=null -> note="正在收件，请先等待当前传输结束"
+            QuickReceive.manualBlocked() -> note="正在处理传输，未切换收件方式。"
             TextSync.current!=null || PeerLinks.lanInbox!=null || PeerLinks.receiving || PeerLinks.synergy!=null ->
                 note="请先停止其他收件或键鼠共享"
             !PcDirect.permitted(context) -> {permissionFor=pc;permission.launch(PcDirect.permission)}
@@ -82,11 +96,10 @@ internal class PcReceiveChoice private constructor(
             else -> {receipts=emptyList();note="";direct=pc}
         }
     }
-    fun select(pc:LanDiscovery.Target) {
-        val g = if (PeerLinks.fileClipboardRoute(pc)!=null && PeerLinks.lanInbox == null)
-            TextSync.start(context, pc.id, false, true) else null
+    fun select(choice:TextSync.FileChoice) {
+        val g=choice.claim(context)
         if (g != null) { owned = g; note = "" }
-        else note = "连接已变化或其他接收正在使用，请重新选择"
+        else note = "连接或提醒已变化，请检查当前接收并重新选择"
     }
     // Don't take over the automatic receiver just to show its status.
     LaunchedEffect(initial) {
@@ -106,68 +119,139 @@ internal class PcReceiveChoice private constructor(
             stop()
         }
     }
-    AlertDialog(
-        onDismissRequest = { stop(); dismiss() },
-        title = { Text(if (direct!=null) "电脑原生互传" else if (grant == null) "选择文件来源" else "从"+(selected?.kind?:"设备")+"接收文件") },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val source=direct
-                if(source!=null){
-                    Text(source.peer.name,color=deviceTextColor(),style=MaterialTheme.typography.titleMedium)
-                    LanFileOffer(source,directMode=true){message,files->
-                        direct=null;note=message;receipts=files
+    val showing=direct!=null || grant!=null
+    androidx.compose.ui.window.Dialog(onDismissRequest={stop();dismiss()},
+        properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)){
+        Surface(modifier=Modifier.safeDrawingPadding().padding(12.dp).widthIn(max=558.dp)
+            .fillMaxWidth().heightIn(max=760.dp),shape=RoundedCornerShape(26.dp),
+            color=MaterialTheme.colorScheme.surface){
+            Column(Modifier.padding(horizontal=18.dp,vertical=14.dp)){
+                Row(verticalAlignment=Alignment.CenterVertically){
+                    Text(when{direct!=null->"电脑直连接收";grant!=null->"文件剪贴板";else->"接收文件"},
+                        Modifier.weight(1f),style=MaterialTheme.typography.titleLarge)
+                    TextButton(onClick={stop();dismiss()}){ Text("关闭") }
+                }
+                if(!showing)Row(Modifier.fillMaxWidth().padding(vertical=8.dp)
+                    .background(MaterialTheme.colorScheme.surfaceContainerHigh,RoundedCornerShape(18.dp))
+                    .padding(4.dp).selectableGroup()){
+                    listOf("小米互传","剪贴板","附近设备").forEachIndexed{i,label->
+                        val chosen=tab==i
+                        Box(Modifier.weight(1f).heightIn(min=48.dp).clip(RoundedCornerShape(15.dp))
+                            .background(if(chosen)MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent)
+                            .selectable(chosen,enabled=permissionFor==null,role=Role.Tab,onClick={
+                                if(tab!=i){tab=i;note=""}
+                            }).padding(vertical=6.dp),contentAlignment=Alignment.Center){
+                            Text(label,color=if(chosen)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                style=MaterialTheme.typography.titleSmall)
+                        }
                     }
-                }else if (grant == null) {
-                    if(note.isNotEmpty())Text(note)
-                    TransferProofs(receipts,received=true)
-                    if(pcs.isNotEmpty()){
-                        Text("电脑原生互传", color=deviceTextColor(),style=MaterialTheme.typography.titleMedium)
-                        Text("在电脑右键文件 → 使用小米互传发送。不用复制文件；必要时仅建立临时直连。")
-                        pcs.sortedByDescending{it.route===initial?.route}.forEach {pc ->
-                            key("native",pc.route){
-                                val automatic=QuickReceive.pcAuto(context,pc.peer)
-                                if(automatic)Text(pc.peer.name+" · 自动收件已开启。平板亮屏解锁时，可关闭此页直接从电脑发送。")
-                                Button(modifier=Modifier.fillMaxWidth(),onClick={native(pc)}){
-                                    Text((if(automatic)"手动接收 · " else "电脑互传 · ")+pc.peer.name)
+                }
+                key(tab,showing){
+                    Column(Modifier.fillMaxWidth().weight(1f,fill=false).verticalScroll(rememberScrollState())
+                        .padding(vertical=8.dp),verticalArrangement=Arrangement.spacedBy(10.dp)){
+                        val source=direct
+                        if(source!=null){
+                            Text(source.peer.name,style=MaterialTheme.typography.titleMedium)
+                            LanFileOffer(source,directMode=true){message,files->
+                                direct=null;note=message;receipts=files
+                            }
+                        }else if(grant!=null){
+                            if(selected!=null&&TextSync.current===grant){
+                                Text(selected.name,style=MaterialTheme.typography.titleMedium)
+                                ClipboardFilesPanel(grant)
+                            }
+                        }else{
+                            AutoReceiveCard(inDialog=true)
+                            if(note.isNotEmpty())Text(note,color=MaterialTheme.colorScheme.primary)
+                            when(tab){
+                                0 -> {
+                                    TransferProofs(receipts,received=true)
+                                    val automatic=QuickReceive.enabled(context)
+                                    Text(when{
+                                        QuickReceive.inProgress -> "自动收件进行中，关闭此页不会中断。"
+                                        !automatic -> "自动收件已关闭。可在互联设置打开“小米互传”，或手动接收电脑文件。"
+                                        pcs.isEmpty()&&handheld.isEmpty() -> "还没有已同步的设备。请先在设备中心连接同账号的手机、平板或电脑。"
+                                        else -> "保持本机亮屏解锁。电脑右键文件、手机或平板点分享，选择小米互传 → 本机。"
+                                    },style=MaterialTheme.typography.bodyMedium)
+                                    pcs.sortedByDescending{it.route===initial?.route}.forEach{pc->
+                                        key(pc.route){
+                                            val auto=QuickReceive.pcAuto(context,pc.peer)
+                                            val help=when{
+                                                auto -> "已开启自动收件，可关闭此页"
+                                                !PcDirect.permitted(context) -> "直连需要附近设备权限"
+                                                PcDirect.capabilities(context)==0 -> "请检查 Wi-Fi 和直连支持"
+                                                else -> "请先手动接收，再从电脑发送"
+                                            }
+                                            ReceivePeer(pc.peer,help,if(auto)"手动接收" else "直连接收",
+                                                permissionFor==null&&!QuickReceive.inProgress){native(pc)}
+                                        }
+                                    }
+                                    handheld.forEach{peer->
+                                        val route=PeerLinks.shareRoute(peer)?:return@forEach
+                                        val pin=PeerLinks.pinned(peer)?:return@forEach
+                                        val allowed=AutoLinks.handheldDirectEnabled(context,peer,pin)
+                                        val help=when{
+                                            !automatic -> "自动收件已关闭"
+                                            !AutoLinks.centerBound(context,peer,pin) -> "仅局域网 · 直连需要记住设备"
+                                            !allowed -> "仅局域网 · 对方可能要求直连"
+                                            !PcDirect.permitted(context) -> "直连需要附近设备权限"
+                                            PcDirect.capabilities(context)==0 -> "请检查 Wi-Fi 和直连支持"
+                                            else -> "已允许按需直连，发完即断"
+                                        }
+                                        key(route){
+                                            ReceivePeer(peer,help,"收件设置",QuickReceive.cancelAction==null){
+                                                if(PeerLinks.shareRoute(peer)===route&&route.live()&&PeerLinks.pinned(peer)==pin)
+                                                    mobile(peer)
+                                                else note="连接已变化，请重新选择设备"
+                                            }
+                                        }
+                                    }
+                                }
+                                1 -> {
+                                    Text(when{
+                                        clipboardPeers.isEmpty() -> "请先在设备中心连接支持文件剪贴板的设备。"
+                                        clipboardPeers.any{it.id in PeerLinks.reminders} -> "点选有提醒的设备查看文件信息。确认前不会下载。"
+                                        else -> "点选设备，再在对端复制文件。仅支持小米跨设备文件剪贴板。"
+                                    },style=MaterialTheme.typography.bodyMedium)
+                                    clipboardPeers.forEach{peer->
+                                        val choice=TextSync.FileChoice(peer)
+                                        val hint=choice.hint
+                                        key(peer,hint){
+                                            ReceivePeer(peer,when{
+                                                hint==null->"等待对端复制文件"
+                                                hint.item.imageCode>=0->"有图片待确认"
+                                                else->"${hint.item.files} 个文件待确认"
+                                            },if(hint==null)"选择" else "查看",true){
+                                                select(choice)
+                                            }
+                                        }
+                                    }
+                                }
+                                else -> {
+                                    Text("接收附近设备通过小米互传发送的文件。可能使用蓝牙和 Wi-Fi 直连，未验证的发送方仍需确认。")
+                                    Button(enabled=!QuickReceive.inProgress,onClick={
+                                        if(QuickReceive.manualBlocked())note="请在当前传输结束后再开启附近接收" else nearby()
+                                    },modifier=Modifier.fillMaxWidth()){Text("打开附近设备接收")}
                                 }
                             }
                         }
-                        HorizontalDivider()
                     }
-                    Text("图片与文件剪贴板 · 局域网", color = deviceTextColor(), style = MaterialTheme.typography.titleMedium)
-                    if (clipboardPeers.isEmpty()) {
-                        Text("暂无在线来源，请先在设备中心连接手机、平板或电脑。")
-                    } else {
-                        Text(if(clipboardPeers.any { it.id in PeerLinks.reminders })
-                            "点选有提醒的设备，再查看文件信息。确认前不会下载。"
-                            else "点选设备，再到对端复制文件。手机需支持小米跨设备文件复制；文件管理器内的移动或粘贴不一定会触发。")
-                        clipboardPeers.forEach { pc ->
-                            key(pc.id) {
-                                FilledTonalButton(modifier = Modifier.fillMaxWidth(), onClick = {
-                                    select(pc)
-                                }) {
-                                    val count=PeerLinks.reminders[pc.id]?.item?.files
-                                    Text(if(count==null)"从"+pc.kind+" · " + pc.name + " 接收" else pc.name+" · "+count+" 个文件待确认")
-                                }
-                            }
-                        }
-                    }
-                    HorizontalDivider()
-                    if(QuickReceive.enabled(androidx.compose.ui.platform.LocalContext.current)) {
-                        Text("仅同账号设备",style=MaterialTheme.typography.titleMedium)
-                        Text("亮屏解锁时，已验证的同账号电脑可直接右键发送，无需打开此页。电脑互传需要附近设备权限，剪贴板文件仍由你选择。")
-                    }
-                    Text("附近设备", style = MaterialTheme.typography.titleMedium)
-                    Text("普通小米互传可能需要蓝牙和 Wi-Fi 直连。仅使用局域网时请选文件剪贴板，或用支持局域网的同账号设备主动发送。")
-                    TextButton(onClick = nearby) { Text("打开附近设备接收") }
-                } else if (selected != null && TextSync.current === grant) {
-                    Text(selected.name, color = deviceTextColor(), style = MaterialTheme.typography.titleMedium)
-                    ClipboardFilesPanel(grant)
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = { stop(); dismiss() }) { Text(if (grant == null && direct==null) "取消" else "关闭") }
         }
-    )
+    }
+}
+
+@Composable private fun ReceivePeer(peer:LanDiscovery.Target,help:String,action:String,enabled:Boolean,onClick:()->Unit){
+    Surface(color=MaterialTheme.colorScheme.surfaceContainerLow,shape=RoundedCornerShape(18.dp)){
+        Row(Modifier.fillMaxWidth().padding(12.dp),verticalAlignment=Alignment.CenterVertically){
+            DeviceArt(peer.type,Modifier.size(44.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)){
+                Text(peer.name,style=MaterialTheme.typography.titleMedium,maxLines=2,overflow=TextOverflow.Ellipsis)
+                Text(help,color=MaterialTheme.colorScheme.onSurfaceVariant,style=MaterialTheme.typography.bodySmall)
+            }
+            TextButton(onClick=onClick,enabled=enabled){Text(action)}
+        }
+    }
 }

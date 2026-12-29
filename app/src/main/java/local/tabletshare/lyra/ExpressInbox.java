@@ -11,18 +11,140 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.crypto.Cipher;
 import javax.crypto.spec.*;
+import local.tabletshare.PcFileBatch;
 import static local.tabletshare.lyra.LyraProtocol.*;
 import static local.tabletshare.lyra.LyraExpress.*;
 
-/** PC -> tablet MiExpress. Requires a verified parent and authenticated child, plus a live receive grant.
+/** PC or handheld -> tablet MiExpress. Requires a verified parent and authenticated child, plus a live receive grant.
  * One ordered lane. ACK the task only after the Downloads transaction commits. */
 public final class ExpressInbox implements AutoCloseable {
+ // A live parent can outlast several screen unlocks. A file child, its
+ // pending writes and queued UI callbacks must never cross a revocation.
+ // Keep a cancelled ticket reserved until its worker finishes rollback.
+ public static final class ScreenWindow<T> {
+  /** A dismissed credential challenge is not a dismissed keyguard (swipe, trust agent). */
+  public static boolean unlocked(boolean interactive,boolean deviceLocked,boolean keyguardShowing){
+   return interactive && !deviceLocked && !keyguardShowing;
+  }
+  public static final class Epoch {private Epoch(){}}
+  // A foreground visit can end and restart between two socket polls,
+  // even if the device never locked. Never reactivate a retired visit.
+  public static final class Visit {
+   private final ScreenWindow<?> screen;
+   private final Epoch opened;
+   private volatile boolean stopped;
+   private Visit(ScreenWindow<?> screen){this.screen=screen;opened=screen.epoch();}
+   public boolean live(){return !stopped&&screen.valid(opened);}
+   public void stop(){stopped=true;}
+  }
+  public Visit visit(){return new Visit(this);}
+  private volatile Epoch epoch=new Epoch();
+  private T current;
+  private String marker;
+  public Epoch epoch(){return epoch;}
+  public boolean valid(Epoch e){return epoch==e;}
+  public synchronized T current(){return current;}
+  public synchronized String marker(){return marker;}
+  public synchronized T revoke(){
+   marker=null;
+   deliveries.clear();
+   epoch=new Epoch();
+   return current;
+  }
+  public synchronized boolean admit(Epoch e,T ticket,String action){
+   if(!valid(e)||current!=null||ticket==null||action==null)return false;
+   current=ticket;
+   marker=action;
+   return true;
+  }
+  public synchronized boolean release(T ticket){
+   if(ticket==null||ticket!=current)return false;
+   current=null;
+   return true;
+  }
+  public synchronized boolean accepts(Epoch e,String action){
+   return valid(e)&&Objects.equals(marker,action);
+  }
+  // Store only successful automatic deliveries, before the next admission can
+  // replace marker. These handles never go into an Intent or savedInstanceState.
+  public static final class Delivery {
+   public static final long TTL_MS=300_000L;
+   public final long created,bytes;
+   public final int count,source;
+   private Delivery(List<TransferProof> items,int source,long now){
+    created=now;count=items.size();this.source=source;
+    long total=0;
+    for(TransferProof item:items)total+=item.size;
+    bytes=total;
+   }
+  }
+  private final LinkedHashMap<Delivery,List<TransferProof>> deliveries=new LinkedHashMap<>();
+  private void trim(long now){
+   deliveries.keySet().removeIf(d->now<d.created||now-d.created>=Delivery.TTL_MS);
+  }
+  public synchronized boolean finish(T ticket,Epoch e,String action,List<TransferProof> saved,int source,long now){
+   // A revoked worker must release its own reservation, but cannot publish.
+   if(!release(ticket)||action==null||!accepts(e,action))return false;
+   if(now>=0&&!saved.isEmpty()){
+    trim(now);
+    List<TransferProof> frozen=Collections.unmodifiableList(new ArrayList<>(saved));
+    deliveries.put(new Delivery(frozen,source,now),frozen);
+    if(deliveries.size()>5)deliveries.remove(deliveries.keySet().iterator().next());
+   }
+   return true;
+  }
+  public synchronized List<Delivery> recent(long now){
+   trim(now);
+   List<Delivery> list=new ArrayList<>(deliveries.keySet());
+   Collections.reverse(list);
+   return Collections.unmodifiableList(list);
+  }
+  public synchronized List<TransferProof> details(Delivery d,boolean unlocked,long now){
+   if(!unlocked)return Collections.emptyList();
+   trim(now);
+   return deliveries.getOrDefault(d,Collections.emptyList());
+  }
+  public synchronized void clearRecent(){deliveries.clear();}
+  // Only the public, random lookup token goes into the immutable notification.
+  // The cancellation marker stays separate. A late tap cannot select a new batch.
+  public synchronized Receipt receipt(Epoch e,String action,List<TransferProof> proofs,long now){
+   if(current!=null||action==null||!accepts(e,action)||proofs.isEmpty()||now<0)return null;
+   return new Receipt(this,e,action,proofs,now);
+  }
+  public static final class Receipt {
+   public static final long TTL_MS=30000;
+   public final String token=UUID.randomUUID().toString();
+   private final ScreenWindow<?> screen;
+   private final Epoch issued;
+   private final String marker;
+   private final List<TransferProof> batch;
+   private final long created;
+   private Receipt(ScreenWindow<?> screen,Epoch e,String marker,List<TransferProof> items,long now){
+    this.screen=screen;issued=e;this.marker=marker;created=now;
+    batch=Collections.unmodifiableList(new ArrayList<>(items));
+   }
+   public List<TransferProof> resolve(String id,boolean unlocked,long now){
+    if(!unlocked||!token.equals(id)||now<created||now-created>=TTL_MS)return Collections.emptyList();
+    synchronized(screen){
+     return screen.current==null&&screen.accepts(issued,marker)?batch:Collections.emptyList();
+    }
+   }
+  }
+ }
  public enum Stage { VERIFIED, LAN_ONLY_INLINE, ACCEPTED, PORT_REPLIED, WAITING_FOR_OFFER,
+                     PC_JOIN_FAILED, PC_JOIN_TIMEOUT, PC_JOIN_RELEASE_SENT, PC_JOIN_RELEASE_FAILED,
+                     MOBILE_JOIN_FAILED, MOBILE_JOIN_TIMEOUT, MOBILE_JOIN_RELEASE_SENT, MOBILE_JOIN_RELEASE_FAILED,
+                     FILE_RETRY_HELLO, DIRECT_ENDED_BEFORE_OFFER,
+                     DIRECT_WAIT_INVITE, DIRECT_JOINING, DIRECT_LINK_VERIFIED, DIRECT_RETIRED,
                      STORAGE_READY, STORAGE_UNAVAILABLE, SPACE_LOW, DOWNLOAD_PUBLISHED,
                      MOBILE_DIRECT_REQUEST, MOBILE_DIRECT_DISABLED, MOBILE_LAN_REQUEST,
                      MOBILE_NO_REQUEST, MOBILE_NO_PORT, MOBILE_CHANNEL_ERROR, MOBILE_CLOSE }
  public interface Gate extends LyraChannel.Receiver {
   default void stage(Stage stage){}
+  default void directUnavailable(){status("小米互传 · 临时直连未建成，未收到文件");}
+  // Only a background gate may accept a new hello while a group is forming.
+  // A single-use foreground choice must not carry over to another attempt.
+  default boolean allowRetryHello(){return false;}
   default boolean handheld(){return false;}
   default boolean directEnabled(){return false;}
   default DirectUpgrade.Join direct(){return null;}
@@ -45,9 +167,18 @@ public final class ExpressInbox implements AutoCloseable {
  public static final class Entry {
   public final String name;
   public final long size;
-  private final String tag,sha256;
+  private final String tag,sha256,wireName;
   Entry(String name,String tag,long size,String sha256){
+   this(name,tag,size,sha256,name);
+  }
+  private Entry(String name,String tag,long size,String sha256,String wireName){
    this.name=name;this.tag=tag;this.size=size;this.sha256=sha256;
+   this.wireName=wireName;
+  }
+  public boolean renamed(){return !name.equals(wireName);}
+  TransferProof readback(TransferProof proof)throws IOException{
+   if(proof.size!=size || !proof.name.equals(name))throw new IOException("下载项与清单不一致");
+   return proof.compareSender(sha256);
   }
   boolean matches(byte[] digest){
    if(sha256==null)return true;
@@ -69,9 +200,15 @@ public final class ExpressInbox implements AutoCloseable {
  private volatile boolean stopped,ended,saved;
  private boolean notified;
  private boolean committing;
- // Only the silent-parent watchdog may wait for this local operation.
+ private boolean cancelled;
+ // The silent-parent watchdog and next hello may wait for this local operation.
  // No sockets, credentials, grant or file data are retained by the window.
  static final class CommitWindow {
+  // The background ticket is released in Gate.finished, not when the
+  // storage write returns. A fresh handshake must not race that callback.
+  enum Result { BUSY, PUBLISHED, ABORTED }
+  private volatile Result result=Result.BUSY;
+  Result result(){return result;}
   private final long started,total;
   private long lastRead;
   private volatile long until;
@@ -99,7 +236,15 @@ public final class ExpressInbox implements AutoCloseable {
  /** Local publication and transport completion are separate facts. Even
   * a drained receipt is not proof of what the remote UI displayed. */
  public boolean receiptPending(){return saved&&!receiptDrained;}
- private volatile String result="电脑互传已中断";
+ // Only after publication and queuing the receipt can another file hello
+ // be retained during the transport drain. This grants no file access.
+ synchronized boolean awaitingReceiptAck(){return !stopped&&saved&&receiptQueued&&!receiptDrained;}
+ synchronized CommitWindow committingWindow(){
+  return committing&&!ended&&!stopped?window:null;
+ }
+ private volatile String result="小米互传已中断";
+ private volatile boolean publicationUnknown;
+ public boolean publicationUnknown(){return publicationUnknown;}
  private int serial=1;
  private long total,received;
  private volatile long lastBlockMs;
@@ -163,35 +308,55 @@ public final class ExpressInbox implements AutoCloseable {
   String s=StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap((byte[])obj)).toString();
   check(!s.isBlank()&&!s.matches("(?s).*[\\p{Cc}\\p{Cf}].*"));return s;
  }
- static boolean sameBaseName(String expectedName,String rawPathOrLabel){
+ static String baseName(String rawPathOrLabel){
   int split=Math.max(rawPathOrLabel.lastIndexOf('\\'),rawPathOrLabel.lastIndexOf('/'));
-  String base=rawPathOrLabel.substring(split+1);
+  return rawPathOrLabel.substring(split+1);
+ }
+ static boolean sameBaseName(String expectedName,String rawPathOrLabel){
+  String base=baseName(rawPathOrLabel);
   return java.text.Normalizer.normalize(expectedName,java.text.Normalizer.Form.NFC)
       .equals(java.text.Normalizer.normalize(base,java.text.Normalizer.Form.NFC));
  }
  static List<Entry> manifest(byte[] body)throws IOException{
   List<Entry> entries=new ArrayList<>();int[] at={0};long total=0;
-  Set<String> names=new HashSet<>(),ids=new HashSet<>();
+  List<String> names=new ArrayList<>();
+  Set<String> ids=new HashSet<>();
   while(at[0]<body.length){
    long k=readVarint(body,at);int tag=(int)(k>>>3),wire=(int)(k&7);check(tag>0);
    if(wire==0){readVarint(body,at);continue;}
    if(wire==1||wire==5){int w=wire==1?8:4;check(w<=body.length-at[0]);at[0]+=w;continue;}
    check(wire==2);long length=readVarint(body,at);check(length>=0&&length<=body.length-at[0]);
    int pos=at[0];at[0]+=(int)length;if(tag!=5)continue;
-   Map<Integer,Object> f=fields(Arrays.copyOfRange(body,pos,at[0]));
+   Map<Integer,Object> f;
+   try{f=fieldsWithSingleBytes(Arrays.copyOfRange(body,pos,at[0]),4);}
+   catch(IllegalArgumentException bad){throw new IOException("文件清单格式无效",bad);}
    String name=utf(f.get(1)),id=utf(f.get(3));
    check(!name.startsWith(".")&&!name.contains("/")&&!name.contains("\\")&&!name.contains(":")&&
       name.equals(name.trim())&&name.getBytes(StandardCharsets.UTF_8).length<=240);
-   check(names.add(name.toLowerCase(Locale.ROOT))&&ids.add(id)&&entries.size()<256);
+   check(ids.add(id)&&entries.size()<256);
+   names.add(name);
    Object n=f.getOrDefault(2,0L);check(n instanceof Long&&(long)n>=0&&(long)n<=LIMIT-total);
    String digest=null;
-   if(f.get(4) instanceof byte[]&&((byte[])f.get(4)).length==64){
-    String s=new String((byte[])f.get(4),StandardCharsets.US_ASCII);
-    if(s.matches("[a-fA-F0-9]{64}"))digest=s;
+   // Ordinary MiShare invitations may omit the hash or explicitly send "".
+   // A nonempty claim must survive validation and match the saved bytes.
+   byte[] claim=(byte[])f.get(4);
+   if(claim!=null&&claim.length!=0){
+    check(claim.length==64);
+    digest=new String(claim,StandardCharsets.US_ASCII);
+    check(digest.matches("[a-fA-F0-9]{64}"));
    }
    total+=(long)n;entries.add(new Entry(name,id,(long)n,digest));
   }
-  check(!entries.isEmpty());return Collections.unmodifiableList(entries);
+  check(!entries.isEmpty());
+  // Identify each item by its unique tag, never by its display name.
+  // Assign Download names in manifest order, not arrival order.
+  List<String> unique=PcFileBatch.uniqueNames(names);
+  for(int i=0;i<entries.size();i++){
+   Entry e=entries.get(i);
+   if(!e.name.equals(unique.get(i)))
+    entries.set(i,new Entry(unique.get(i),e.tag,e.size,e.sha256,e.wireName));
+  }
+  return Collections.unmodifiableList(entries);
  }
  private Frame take(int branch)throws Exception{
   live();Frame ev=incoming.poll(40,TimeUnit.SECONDS);live();check(ev!=null&&ev.branch==branch);return ev;
@@ -273,7 +438,13 @@ public final class ExpressInbox implements AutoCloseable {
    gate.status("电脑互传 · 等待文件邀请");
    byte[] offer=message(1);long req=request(offer);
    phase="文件清单";
-   List<Entry> entries=manifest(offer);
+   List<Entry> entries;
+   try{entries=manifest(offer);}
+   catch(IOException|IllegalArgumentException invalid){
+    // The envelope and request id are valid. Decline this request instead
+    // of making the sender time out while waiting for an acceptance.
+    live();reply(2,req,number(3,1));result="文件清单无效，已拒绝接收";return;
+   }
    Map<String,Entry> left=new HashMap<>();for(Entry file:entries){left.put(file.tag,file);total+=file.size;}
    // A sender may connect before sending its offer, or wait for acceptance.
    // The kernel can queue one early connection. Do not read any file bytes yet.
@@ -283,7 +454,21 @@ public final class ExpressInbox implements AutoCloseable {
    }
    phase="准备存储";
    live();
-   try(PendingBatch<?> pending=new PendingBatch<>(gate.storage(this),entries,total)){
+   // Only preflight may decline the offer. After accepting it, never send
+   // a second decision for a write/readback failure. Keep storage details
+   // local; the wire response is identical to a normal refusal.
+   PendingBatch<?> pending;
+   try{
+    pending=new PendingBatch<>(gate.storage(this),entries,total);
+   }catch(PendingBatch.UnavailableException|PendingBatch.SpaceException failure){
+    live();
+    boolean missing=failure instanceof PendingBatch.UnavailableException;
+    gate.stage(missing?Stage.STORAGE_UNAVAILABLE:Stage.SPACE_LOW);
+    reply(2,req,number(3,1));
+    result=missing?"下载存储暂不可用，请检查存储状态后重发":"下载空间不足，未保存文件";
+    return;
+   }
+   try(pending){
    gate.stage(Stage.STORAGE_READY);
    reply(2,req,number(3,0));Set<Integer> used=new HashSet<>();
    phase="等待文件连接";
@@ -314,7 +499,7 @@ public final class ExpressInbox implements AutoCloseable {
      String display=utfBounded(label,4096);
      // A PC/Mac may include the directory path in the display label.
      // Never use the label or its path to create a file.
-     check(sameBaseName(file.name,display));
+     check(sameBaseName(file.wireName,display));
     }
     phase="创建待发布下载项";
     try(OutputStream out=new BufferedOutputStream(pending.open(file),65536)){
@@ -374,18 +559,15 @@ public final class ExpressInbox implements AutoCloseable {
    }
    result="已接收 "+entries.size()+" 个文件，已保存到 Download";
    }
-  }catch(PendingBatch.UnavailableException unavailable){
-   gate.stage(Stage.STORAGE_UNAVAILABLE);
-   result="下载存储暂不可用，请检查存储状态后重发";
-  }catch(PendingBatch.SpaceException full){
-   gate.stage(Stage.SPACE_LOW);
-   result="下载空间不足，未保存文件";
+  }catch(PendingBatch.PublicationUnknown uncertain){
+   publicationUnknown=true;
+   result=PendingBatch.PublicationUnknown.MESSAGE;
   }catch(Exception failure){
    // No exception text, payloads, addresses, paths, keys, or names.
    if(gate.directEnabled())android.util.Log.w("TabletDirect","收件停止："+phase+" "+
       (failure instanceof GeneralSecurityException?"校验":failure instanceof EOFException?"提前结束":
        failure instanceof InterruptedException?"中断":failure instanceof SocketException?"连接":"未通过"));
-   result=saved?"文件已保存，电脑尚未确认":"电脑互传已中断，未保存文件 · "+phase;
+   result=saved?"文件已保存，对方尚未确认":"小米互传已中断，未保存文件 · "+phase;
   }
   finally{
    closeSockets();Arrays.fill(key,(byte)0);
@@ -407,7 +589,16 @@ public final class ExpressInbox implements AutoCloseable {
    if(!stopped||!ended||notified)return;
    notified=true;
   }
-  gate.finished(this,receiptPending()?"文件已校验并保存到 Download。回执送达状态未知，无需重发。":result,saved);
+  boolean released=false;
+  try{
+   gate.finished(this,receiptPending()?"文件已校验并保存到 Download。回执送达状态未知，无需重发。":result,saved);
+   released=true;
+  }finally{
+   synchronized(this){
+    if(window!=null)window.result=released&&saved&&!cancelled?
+        CommitWindow.Result.PUBLISHED:CommitWindow.Result.ABORTED;
+   }
+  }
  }
  void transportClosed(boolean drained){
   synchronized(this){
@@ -419,6 +610,7 @@ public final class ExpressInbox implements AutoCloseable {
  private void stop(boolean cancel){
   boolean interrupt;
   synchronized(this){
+   if(cancel)cancelled=true;
    if(stopped&&(!cancel||ended))return;
    stopped=true;
    interrupt=!ended&&(cancel||!committing);

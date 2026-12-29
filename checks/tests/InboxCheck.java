@@ -9,9 +9,52 @@ import static local.tabletshare.lyra.LyraProtocol.*;
 import static local.tabletshare.lyra.AccountPairSmoke.*;
 
 final class InboxCheck {
+ static void hashClaims()throws Exception{
+  byte[] info=concat(text(1,"a.txt"),text(3,"id"));
+  TransferProof empty=new TransferProof.Counter(0).finish("a.txt");
+  String sha=empty.sha256;
+  for(byte[] absent:new byte[][]{new byte[0],text(4,"")}){
+   ExpressInbox.Entry e=ExpressInbox.manifest(bytes(5,concat(info,absent))).get(0);
+   ok(!e.readback(empty).senderMatched);
+  }
+  for(String valid:new String[]{sha,sha.toUpperCase(Locale.ROOT)}){
+   byte[] row=concat(info,text(4,valid),text(5,"text/plain"),number(9,0),number(9,1));
+   ok(ExpressInbox.manifest(bytes(5,row)).get(0).readback(empty).senderMatched);
+  }
+  byte[] good=text(4,sha);
+  for(byte[] bad:new byte[][]{text(4,sha.substring(1)),text(4,sha+"0"),text(4,"g".repeat(64)),
+      bytes(4,new byte[64]),number(4,0),new byte[]{37,0,0,0,0},new byte[]{33,0,0,0,0,0,0,0,0},
+      concat(good,text(4,"")),concat(text(4,""),good),concat(good,good),concat(number(4,0),good),
+      concat(good,text(4,"0".repeat(64))),concat(good,new byte[]{37,0,0,0,0})}){
+   try{ExpressInbox.manifest(bytes(5,concat(info,bad)));throw new AssertionError("invalid claim accepted");}
+   catch(IOException expected){}
+  }
+  System.out.println("PASS: manifest hash absent, empty, lower/uppercase and 13 invalid wire or digest claims");
+ }
+ static void repeatedNames()throws Exception{
+  String[] original={"报告.txt","报告.TXT","报告 (1).txt","报告.txt","e\u0301.txt","é.txt","报告 (3).TXT"};
+  String[] wanted={"报告.txt","报告 (2).TXT","报告 (1).txt","报告 (4).txt","e\u0301.txt","é (1).txt","报告 (3).TXT"};
+  ByteArrayOutputStream parts=new ByteArrayOutputStream();
+  for(int i=0;i<original.length;i++)parts.write(bytes(5,concat(text(1,original[i]),text(3,"id"+i))));
+  List<ExpressInbox.Entry> got=ExpressInbox.manifest(parts.toByteArray());
+  for(int i=0;i<wanted.length;i++)ok(wanted[i].equals(got.get(i).name));
+  parts.write(bytes(5,concat(text(1,"other.txt"),text(3,"id0"))));
+  try{ExpressInbox.manifest(parts.toByteArray());throw new AssertionError("reused file id");}catch(IOException expected){}
+  parts.reset();
+  String name="测".repeat(78)+".bin";
+  for(int i=0;i<256;i++)parts.write(bytes(5,concat(text(1,name),text(3,"id"+i))));
+  Set<String> unique=new HashSet<>();
+  for(ExpressInbox.Entry e:ExpressInbox.manifest(parts.toByteArray()))
+   ok(e.name.endsWith(".bin")&&e.name.getBytes(java.nio.charset.StandardCharsets.UTF_8).length<=240&&unique.add(e.name));
+  ok(unique.size()==256);
+  parts.write(bytes(5,concat(text(1,name),text(3,"overflow"))));
+  try{ExpressInbox.manifest(parts.toByteArray());throw new AssertionError("257 files");}catch(IOException expected){}
+  System.out.println("PASS: incoming repeated names, reserved suffixes, NFC, case, long names and unique ids");
+ }
  static void ok(boolean value){if(!value)throw new AssertionError();}
- static LyraAccountAuth.Identity id(KeyPair me,KeyPair peer){
-  return new LyraAccountAuth.Identity(){
+ static LyraSender.Identity id(KeyPair me,KeyPair peer){
+  return new LyraSender.Identity(){
+   public String discoveryId(){return "A1234567";}
    public byte[] accountFeature(){return new byte[]{42};}
    public byte[] certificate(){return me.getPublic().getEncoded();}
    public byte[] sign(byte[] data)throws GeneralSecurityException{
@@ -137,6 +180,7 @@ final class InboxCheck {
   child(parent,pc,pad,false);
   child(parent,pc,pad,true);
   LanInboxCheck.run(parent,pc,pad);
+  repeatedNames();
   DirectSmoke.authorization(parent,pc,pad);
   SynergyCheck.run(parent,pc,pad);
   CenterChannelCheck.run(parent,pc,pad);

@@ -31,7 +31,8 @@ internal object GlobalKeyboard {
         private set
     fun requested(context:Context,peer:LanDiscovery.Target,ticket:SynergyProtocol.Request){
         val pin=PeerLinks.pinned(peer)?:return
-        if(PeerLinks.request(peer)!==ticket||!ticket.pending()||!AutoLinks.keyboardAllowed(context,peer,pin)||
+        if(PeerLinks.request(peer)!==ticket||!ticket.pending()||
+            !(AutoLinks.keyboardAllowed(context,peer,pin)||AutoLinks.displayAllowed(context,peer,pin))||
             PeerLinks.receiving||PeerLinks.lanInbox!=null||!PcDirect.permitted(context))return
         start(context,peer,ticket)
     }
@@ -49,14 +50,15 @@ internal object GlobalKeyboard {
             last="请先开启跨端智联的常驻通知，以便随时停止共享";return
         }
         val ticket=PeerLinks.request(peer)
-        if(automatic!=null&&(ticket!==automatic||!ticket.pending()||!AutoLinks.keyboardAllowed(context,peer,pin)))return
+        if(automatic!=null&&(ticket!==automatic||!ticket.pending()||
+            !(AutoLinks.keyboardAllowed(context,peer,pin)||AutoLinks.displayAllowed(context,peer,pin))))return
         val s=Session(context.applicationContext,scope,peer,parent,pin,route,ticket,automatic!=null)
         current=s
         last=""
         refresh?.invoke()
         scope.launch { s.run() }
     }
-    fun stop(){current?.finish("已停止全局键鼠共享")}
+    fun stop(){current?.let{it.finish(if(it.displaying)"已停止电脑投屏" else "已停止全局键鼠共享")}}
     fun action(a:String?){
         val s=current?:return
         when(a){s.stopAction->stop();s.backAction->s.back()}
@@ -95,7 +97,23 @@ internal object GlobalKeyboard {
             TextSync.channels[peer.id]===parent
         private fun valid()=bound()&&parent.lanEndpoint()?.address==local&&
             power.isInteractive&&!lock.isDeviceLocked
-        private fun active()=ready&&noticeOk&&valid()&&process?.isAlive==true
+        private val inputRequested=CompletableDeferred<Unit>()
+        private val keysGranted=!automatic||AutoLinks.keyboardAllowed(c,peer,pin)
+        private fun keysLive()=keysGranted&&(!automatic||AutoLinks.keyboardAllowed(c,peer,pin))
+        val projection:PcDisplayVisit?=if(automatic&&incoming!=null&&AutoLinks.displayAllowed(c,peer,pin))
+            PcDisplayVisit(c,pin,{
+                valid()&&noticeOk&&!inputRequested.isCompleted&&inbound!=null&&
+                    PeerLinks.synergy?.second===inbound&&AutoLinks.displayAllowed(c,peer,pin)&&
+                    PcDirect.permitted(c)&&TextSync.current==null
+            },::update,::finish) else null
+        val displaying get()=projection?.selected==true
+        val deciding get()=projection!=null&&!displaying&&!inputRequested.isCompleted
+        private fun permitted()=when{
+            displaying->projection?.active()==true
+            inputRequested.isCompleted->keysLive()
+            else->keysLive()||projection!=null&&AutoLinks.displayAllowed(c,peer,pin)
+        }
+        private fun active()=noticeOk&&valid()&&(!ready||process?.isAlive==true)
         private fun visible()=runCatching{
             PcTextSync.notifications(c)&&notices.activeNotifications.any{ posted->
                 posted.id==PcTextSync.NOTIFICATION&&posted.notification.actions?.any{it.actionIntent==stopIntent}==true
@@ -117,6 +135,7 @@ internal object GlobalKeyboard {
             }
         }
         fun back(){
+            if(displaying)return
             if(inbound!=null){requestBack.set(true);return}
             scope.launch(Dispatchers.IO){
                 if(active())runCatching{stream?.returnMouse()}.onFailure{scope.launch{finish("共享已断开")}}
@@ -124,6 +143,7 @@ internal object GlobalKeyboard {
         }
         fun finish(text:String){
             if(!stopped.compareAndSet(false,true))return
+            projection?.close(text)
             reason=text
             status="正在停止共享"
             scope.launch(Dispatchers.IO){
@@ -174,6 +194,7 @@ internal object GlobalKeyboard {
                     update("键鼠通道已打开，等待电脑共享")
                 }
                 override fun received(data:ByteArray){if(active())decoder.receive(data)}
+                override fun pollTransfer(){if(active())decoder.pollReturn()}
             }
             val ch=LyraChannel("pcmanager:synergy",LyraProtocol.channelUserInfo(c.packageName,digest),
                 listener,LyraAccountAuth(identity),identity.discoveryId,Build.MODEL)
@@ -181,16 +202,27 @@ internal object GlobalKeyboard {
             ch.use{check(active());it.run(peer.address,peer.port)}
         }
         private fun pad(ticket:SynergyProtocol.Request?=null,reverse:Boolean=false):SynergyProtocol.SystemPad{
-            val writer=checkNotNull(hid)
             return object:SynergyProtocol.SystemPad{
+                private val writer:TabletHid get()=checkNotNull(hid)
+                override fun inputAllowed()=!displaying&&(inputRequested.isCompleted||keysLive())
+                // Only the parent network loop owns the PC-initiated child.
+                override fun exitRequested()=reverse&&stopped.get()&&!displaying
+                override fun backgroundDisplay()=if(reverse&&automatic&&!inputRequested.isCompleted)
+                    projection?.takeIf{it.active()} else null
+                override fun prepareInput():Boolean{
+                    if(displaying||!keysLive()||!owned()||!this@Session.active())return false
+                    if(ready)return true
+                    inputRequested.complete(Unit)
+                    return false
+                }
                 // Stream, HID parser and edge tracker check the same grant many
                 // times per packet. Share the expensive system checks for that
                 // interval, but always check again immediately before output.
                 private var checkedAt=0L
                 private fun owned()=!reverse||(inbound===this&&PeerLinks.synergy?.second===this&&ticket?.live()==true)
-                private fun outputAllowed()=owned()&&this@Session.active()
+                private fun outputAllowed()=ready&&!displaying&&owned()&&this@Session.active()
                 override fun active():Boolean{
-                    if(!owned()||!bound()||!ready||!noticeOk)return false
+                    if(!owned()||!bound()||!noticeOk)return false
                     val now=System.nanoTime()
                     if(checkedAt!=0L&&now-checkedAt in 0L..6_000_000L)return true
                     if(!this@Session.active()){checkedAt=0L;return false}
@@ -198,8 +230,8 @@ internal object GlobalKeyboard {
                     return true
                 }
                 override fun inputWait()=KeyboardWait()
-                override fun preferLan()=reverse&&automatic&&ticket!=null&&ticket===incoming&&
-                    outputAllowed()&&AutoLinks.preferLan(c,peer,pin)
+                override fun preferLan()=projection==null&&reverse&&automatic&&ticket!=null&&ticket===incoming&&
+                    owned()&&this@Session.active()&&AutoLinks.preferLan(c,peer,pin)
                 override fun lanReady(){
                     check(preferLan()&&lanReady.compareAndSet(false,true))
                 }
@@ -221,7 +253,7 @@ internal object GlobalKeyboard {
                 override fun screenHeight()=TabletHid.span(c.resources.displayMetrics.heightPixels)
                 private var mouseReady=false
                 private val timings=MouseTiming()
-                override fun status(s:String){update(s)}
+                override fun status(s:String){if(!displaying)update(if(deciding)"正在识别电脑协同请求" else s)}
                 override fun observed(type:Int,valid:Boolean){}
                 override fun pointer(dx:Float,dy:Float,click:Boolean){}
                 override fun key(h:Int,v:Int,click:Boolean){
@@ -252,13 +284,11 @@ internal object GlobalKeyboard {
                     }
                 }
                 override fun released(){timings.flush();runCatching{writer.release()};android.util.Log.i("TabletKeys","LEAVE")}
-                override fun ended(){scope.launch{finish("电脑已退出共享")}}
+                override fun ended(){scope.launch{finish(if(displaying)"电脑已结束投屏" else "电脑已退出共享")}}
             }
         }
         private suspend fun negotiate(){
-            device()
-            android.util.Log.i("TabletKeys","HID_READY")
-            update("系统键鼠已就绪，正在验证电脑")
+            update("正在验证电脑，等待键鼠共享请求")
             suspend fun openLan(){
                 val failure=runCatching{connect(pad())}.exceptionOrNull()
                 if(stopped.get()||!valid())return
@@ -323,27 +353,41 @@ internal object GlobalKeyboard {
                     delay(100)
                 }
                 if(!valid()||!noticeOk){finish("平板已锁定、连接变更或通知不可见，未开启共享");return}
-                update("正在启动系统鼠标和键盘")
+                update("正在确认电脑协同类型")
                 val work=scope.async(Dispatchers.IO){
-                    runCatching{negotiate()}
+                    runCatching{
+                        coroutineScope {
+                            val setup=launch {
+                                inputRequested.await()
+                                if(!active()||PeerLinks.route(peer)!==route||
+                                    (automatic&&!AutoLinks.keyboardAllowed(c,peer,pin)))return@launch
+                                update("正在启动系统鼠标和键盘")
+                                device()
+                                android.util.Log.i("TabletKeys","HID_READY")
+                                update("系统键鼠已就绪，等待鼠标移入")
+                            }
+                            try{negotiate()}finally{setup.cancelAndJoin()}
+                        }
+                    }
                 }
                 while(!work.isCompleted&&!stopped.get()){
                     delay(350)
                     noticeOk=visible()
                     if(!valid()||PeerLinks.route(peer)!==route||!noticeOk||
-                        (automatic&&!AutoLinks.keyboardAllowed(c,peer,pin))||
+                        !permitted()||
                         ready&&(process?.isAlive!=true||!present())){
                         finish("平板锁定、通知关闭或键鼠连接已中断")
                     }
                 }
                 if(!stopped.get())finish(when{
-                    !ready->"系统键鼠未就绪，请确认 KernelSU 已授权跨端智联"
+                    !ready&&inputRequested.isCompleted->"系统键鼠未就绪，请确认 KernelSU 已授权跨端智联"
                     phase=="IDENTITY"||phase=="CERTIFICATE"->"电脑证书核对未通过，请重新连接"
                     else->"电脑已结束共享 · $phase"
                 })
                 withTimeoutOrNull(1500){work.join()}
             }finally{
                 stopped.set(true)
+                projection?.close(reason)
                 inbound?.let{owner->
                     if(PeerLinks.synergy?.second===owner)PeerLinks.synergy=null
                     owner.request()?.dismiss()

@@ -11,10 +11,17 @@ import java.util.concurrent.*;
 public final class TransferProof {
     public final String name, sha256;
     public final long size;
+    /** True only after comparing a recognized manifest digest with the
+     * bytes read back from the new Download row. Not a remote disk check. */
+    public final boolean senderMatched;
 
     private final byte[] digest;
 
     private TransferProof(String name, long size, byte[] hash) {
+        this(name,size,hash,false);
+    }
+    private TransferProof(String name,long size,byte[] hash,boolean matched) {
+        senderMatched=matched;
         digest = hash.clone();
         this.name = name;
         this.size = size;
@@ -22,6 +29,12 @@ public final class TransferProof {
         StringBuilder text = new StringBuilder(64);
         for (byte b : hash) text.append(hex[(b & 255) >>> 4]).append(hex[b & 15]);
         sha256 = text.toString();
+    }
+
+    TransferProof compareSender(String declared) throws IOException {
+        if(declared==null)return this;
+        if(!sha256.equalsIgnoreCase(declared))throw new IOException("下载文件与发送清单的 SHA-256 不一致");
+        return new TransferProof(name,size,digest,true);
     }
 
     static final class Counter {
@@ -89,9 +102,9 @@ public final class TransferProof {
     // The peer may respond just as the writer is flushing its EOF marker.
     static TransferProof confirm(Future<TransferProof> writer, String name, long expected,
                                  long progressed) throws IOException {
-        if (writer == null || progressed != expected) throw new IOException("文件正文尚未完整写入");
+        if (writer == null || !writer.isDone() || progressed != expected) throw new IOException("文件正文尚未完整写入");
         try {
-            TransferProof p = writer.get(2,TimeUnit.SECONDS);
+            TransferProof p = writer.get(0,TimeUnit.MILLISECONDS);
             if (p == null || p.size != expected || !p.name.equals(name))
                 throw new IOException("文件写入与回执不一致");
             return p;

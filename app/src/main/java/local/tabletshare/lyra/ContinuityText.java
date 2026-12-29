@@ -17,6 +17,36 @@ public final class ContinuityText {
     // The OS clipboard is text/plain, but the Lyra topic uses text/universal.
     private static final int PLAIN = 236;
     private static final byte[] TOPIC = "topic.name:universalClipboard".getBytes(StandardCharsets.US_ASCII);
+    static final String NOTIFICATION_TOPIC = "topic.name:notifi_trans";
+    private static final byte[] NOTICE = NOTIFICATION_TOPIC.getBytes(StandardCharsets.US_ASCII);
+
+    /** Capability only. A live, verified route and a separate user grant are required. */
+    public static boolean supportsPeer(int type){
+        return type==1 || type==2 || type==4 || type==14 || type==21;
+    }
+
+    /** Caller serializes allocation and send. The preference holds only a number.
+     * One local copy is one publication even when several opted-in peers receive it. */
+    public static final class Publications {
+        private long stamp, allocatedAt;
+        private int allocated=-1;
+        public int reserve(long sourceStamp,long elapsed,int previous,java.util.function.IntConsumer save) {
+            if(sourceStamp<0||elapsed<0)throw new IllegalArgumentException();
+            if(sourceStamp>0 && allocated>=0 && elapsed>=allocatedAt &&
+                    elapsed-allocatedAt<PcTextWindow.MAX_PENDING_MS){
+                if(sourceStamp==stamp)return allocated;
+                if(sourceStamp<stamp)return -1; // late callback after a newer local copy
+            }
+            int next=previous>=0 && previous<126 ? previous+1 : 0;
+            save.accept(next);
+            if(sourceStamp>0){
+                stamp=sourceStamp;
+                allocatedAt=elapsed;
+                allocated=next;
+            }
+            return next;
+        }
+    }
 
     public static boolean canShare(String value) {
         return value!=null && !value.isEmpty() && value.length()<=LIMIT && value.indexOf('\0')<0 &&
@@ -67,6 +97,14 @@ public final class ContinuityText {
     public static Item decode(byte[] data) {return decode(data,false);}
     /** In receive-file mode only read the topic header, never decode clipboard text. */
     public static Item fileNotice(byte[] data){return decode(data,true);}
+    // A foreground file picker and the reminder must agree about change.
+    // Only an unrelated notification preserves a selection. A malformed
+    // replacement invalidates it synchronously, before the UI thread runs.
+    public static Item fileUpdate(byte[] data){
+        Item next=fileNotice(data);
+        if(next!=null||notificationOnly(data))return next;
+        return new Item(-4,"");
+    }
     public static int fileSequence(byte[] data){
         Item marker=decode(data,true);
         return marker==null?-1:marker.sequence;
@@ -110,12 +148,40 @@ public final class ContinuityText {
         }
         return !envelope||kind?result:null;
     }
-    private static Item decode(byte[] data,boolean fileOnly) {
+    // MessageCenter module, publication kind, then the sole topic payload.
+    // Expose a view only: consumers must match their own topic before decoding.
+    static ByteBuffer publication(byte[] data) {
         if(data==null||data.length<3||data[0]!=1||data.length>32768)return null;
+        ByteBuffer env=field(ByteBuffer.wrap(data,1,data.length-1),8,true);
+        return env==null?null:field(env,1,false);
+    }
+    private static boolean topic(ByteBuffer ext,byte[] name) {
+        if(ext.remaining()!=name.length+3 || ext.get()!=0 || ext.get()!=2 || ext.get()!=name.length)return false;
+        for(byte v:name)if(ext.get()!=v)return false;
+        return true;
+    }
+    // Phone notices share the MessageCenter connection. Ignore only an
+    // unambiguous standalone notification, never an invalid or mixed update.
+    // Inspect framing only: do not decode or retain the notification body.
+    static boolean notificationOnly(byte[] data){
         try {
-            ByteBuffer env=field(ByteBuffer.wrap(data,1,data.length-1),8,true);
-            if(env==null)return null;
-            ByteBuffer b=field(env,1,false);
+            ByteBuffer b=publication(data);
+            if(b==null||b.get()!=0||b.get()!=-1||((b.get()&255)>>>4)!=0)return false;
+            int label=b.get()&255;
+            if(label!=NOTICE.length+3||label>b.remaining())return false;
+            ByteBuffer name=b.slice();name.limit(label);
+            b.position(b.position()+label);
+            if(!topic(name,NOTICE)||b.get()!=-2)return false;
+            int base=(b.get()&255)>>>4;
+            if(base>1||base==1&&b.get()!=0)return false;
+            int length=b.get()&255;
+            if(length>=128)length=(length&127)|((b.get()&255)<<7);
+            return length>0&&length<=16384&&length==b.remaining();
+        }catch(java.nio.BufferUnderflowException|IllegalArgumentException ignored){return false;}
+    }
+    private static Item decode(byte[] data,boolean fileOnly) {
+        try {
+            ByteBuffer b=publication(data);
             if(b==null)return null;
             if(b.get()!=0)return null;
             boolean named=false;
@@ -128,11 +194,12 @@ public final class ContinuityText {
                 if(n>b.remaining())return null;
                 ByteBuffer ext=b.slice();ext.limit(n);b.position(b.position()+n);
                 if(id==255){
-                    named=n>=TOPIC.length+3 && ext.get()==0 && ext.get()==2 && ext.get()==TOPIC.length;
-                    if(named)for(byte v:TOPIC)if(ext.get()!=v){named=false;break;}
+                    named=topic(ext,TOPIC);
                     continue;
                 }
-                if(id!=2 && !(id==254&&named))continue;
+                boolean clipboard=id==2 || id==254&&named;
+                named=false;
+                if(!clipboard)continue;
                 if(fileOnly) {
                     // One publication has a sequence byte and up to seven MIME
                     // codes. Never interpret mixed text/file publications as a batch.

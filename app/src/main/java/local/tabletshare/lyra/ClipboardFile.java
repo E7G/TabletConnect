@@ -4,6 +4,7 @@ package local.tabletshare.lyra;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.util.*;
+import local.tabletshare.PcFileBatch;
 import static local.tabletshare.lyra.LyraProtocol.*;
 import static local.tabletshare.lyra.LyraExpress.*;
 
@@ -27,10 +28,19 @@ public final class ClipboardFile {
  private int phase,task,index=-1,remaining,selectedCount;
  private boolean declared,optionalEnd;
  private List<Info> manifest;
+ private final Set<Integer> acceptedTasks=new HashSet<>();
+ private final Set<Integer> collisionTasks=new HashSet<>();
+ public static final class AmbiguousOffer extends IOException {
+  private AmbiguousOffer(){super("对端未能区分同名文件，请在对端分开复制");}
+ }
  private long written,previousLength;
  public static final class Info {
-  public final String name; public final long size;
-  Info(String name,long size){this.name=name;this.size=size;}
+  public final String originalName,name;
+  public final boolean collision;
+  public final long size;
+  Info(String originalName,String name,long size,boolean collision){
+   this.originalName=originalName;this.name=name;this.size=size;this.collision=collision;
+  }
  }
  private Info meta;
  public ClipboardFile(int seq){
@@ -73,26 +83,34 @@ public final class ClipboardFile {
    Map<Integer,Object> res=strict(raw(env,5),3,rows);
    check(Long.valueOf(seq).equals(res.getOrDefault(1,0L))&&Long.valueOf(0).equals(res.getOrDefault(2,0L)));
    check(rows.size()==count);
-   Info[] sorted=new Info[count];
-   Set<String> names=new HashSet<>();
+   String[] names=new String[count];
+   long[] sizes=new long[count];
    for(byte[] data:rows){
     Map<Integer,Object> row=strict(data,0,null);
     Object key=row.getOrDefault(1,0L);check(key instanceof Long&&(Long)key>=0&&(Long)key<count);
-    int i=((Long)key).intValue();check(sorted[i]==null);
+    int i=((Long)key).intValue();check(names[i]==null);
     Map<Integer,Object> file=strict(raw(row,2),0,null);
     String name=ExpressInbox.utf(file.get(1));
     check(((byte[])file.get(1)).length<=255&&name.equals(name.trim())&&!name.contains("/")&&
           !name.contains("\\")&&!name.contains(":")&&!name.startsWith(".")&&!name.endsWith("."));
-    check(names.add(java.text.Normalizer.normalize(name,java.text.Normalizer.Form.NFC).toLowerCase(Locale.ROOT)));
     Object size=file.getOrDefault(2,0L);
     // Metadata is not a request for the file. Charge only selected items.
     check(size instanceof Long&&(Long)size>=0);
-    sorted[i]=new Info(name,(Long)size);
+    names[i]=name;sizes[i]=(Long)size;
+   }
+   // OS 4 FileStreamRequest selects by (sequenceId,itemId), never by
+   // display name. Allocate once, in item order, before the user selects.
+   List<String> local=PcFileBatch.uniqueNames(Arrays.asList(names));
+   Info[] sorted=new Info[count];
+   for(int i=0;i<count;i++){
+    boolean collision=false;
+    for(int j=0;j<count;j++)if(i!=j&&PcFileBatch.sameName(names[i],names[j])){collision=true;break;}
+    sorted[i]=new Info(names[i],local.get(i),sizes[i],collision);
    }
    manifest=Collections.unmodifiableList(Arrays.asList(sorted));
    phase=2;
    return manifest;
-  }catch(IllegalArgumentException e){throw new IOException("电脑文件信息格式无效",e);}
+  }catch(IllegalArgumentException e){throw new IOException("对端文件信息格式无效",e);}
  }
  // Bits are the original UniversalClipboard row indices, NOT picker ordinals.
  // UI and receiver share the same overflow-safe size bound. Zero-byte files
@@ -127,14 +145,28 @@ public final class ClipboardFile {
  public byte[] acceptOffer(byte[] data)throws IOException{
   check(phase==3);
   Frame f=parse(data);check(f.branch==2&&intField(f,1)==1);
-  task=intField(f,0);
+  int nextTask=intField(f,0);
   byte[] val=f.fields.get(2);
   check(Integer.valueOf(257).equals(f.types.get(2))&&val!=null);
   Frame info=parse(node(0x101,65535,val));check(info.branch==0);
   byte[] length=info.fields.get(0);check(length!=null&&length.length==8&&Integer.valueOf(4).equals(info.types.get(0)));
   long n=ByteBuffer.wrap(length).getLong();
   check(n==-1||n==meta.size);
-  if(info.fields.get(2)!=null&&info.fields.get(2).length!=0)check(ExpressInbox.sameBaseName(meta.name,ExpressInbox.utfBounded(info.fields.get(2),4096)));
+  byte[] label=info.fields.get(2);
+  if(label!=null&&label.length!=0){
+   // macOS may send a full path in decomposed form. A manifest containing
+   // both spellings still needs an exact match for the selected item.
+   String base=ExpressInbox.baseName(ExpressInbox.utfBounded(label,4096));
+   check(meta.collision?meta.originalName.equals(base):ExpressInbox.sameBaseName(meta.originalName,base));
+  }
+  else if(meta.collision)throw new AmbiguousOffer();
+  // A local alias is never a wire label. Ambiguous names require a
+  // distinct task, even when the sender reports the same length twice.
+  // Leave the previous task intact until all offer checks have passed.
+  if(collisionTasks.contains(nextTask)||(meta.collision&&acceptedTasks.contains(nextTask)))throw new AmbiguousOffer();
+  acceptedTasks.add(nextTask);
+  if(meta.collision)collisionTasks.add(nextTask);
+  task=nextTask;
   declared=n>=0;optionalEnd=false;
   phase=n==0?5:4;return event(2);
  }

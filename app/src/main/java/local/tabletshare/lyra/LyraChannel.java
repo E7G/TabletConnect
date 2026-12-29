@@ -69,6 +69,8 @@ public final class LyraChannel implements AutoCloseable {
   default boolean relaySdk(){return false;}
   default boolean syncOverLan(){return false;}
   default int wifiCapabilities(){return 0;}
+  // Advertising Wi-Fi hardware in a LAN hello is not a grant to migrate.
+  default int directCapabilities(){return 0;}
   default int wlanChannel(InetAddress local){return 0;}
   default Receiver receiver(){return null;}
   default CenterChannel center(){return null;}
@@ -98,6 +100,7 @@ public final class LyraChannel implements AutoCloseable {
  private boolean synced,ready,requested;private volatile boolean opened;
  private volatile long closeDeadline;
  private int remoteNetId,peerChannel;
+ private final LyraProtocol.ProxyParts proxyParts=new LyraProtocol.ProxyParts();
  private Wire control,media;
  private SdkFileLane sdk;
  private long progressDeadline;
@@ -178,7 +181,7 @@ public final class LyraChannel implements AutoCloseable {
       if(active.getSoTimeout()!=timeout)active.setSoTimeout(timeout);
      }
     }
-    if(opened && ("com.miui.mishare.connectivity:miLyraShareTransfer".equals(service)||"pcmanager:miLyraShareTransfer".equals(service)||"com.xiaomi.hyperConnect:miLyraShareTransfer".equals(service)||ClipboardFile.supported(service)))listener.pollTransfer();
+    if(opened && ("pcmanager:synergy".equals(service)||"com.miui.mishare.connectivity:miLyraShareTransfer".equals(service)||"pcmanager:miLyraShareTransfer".equals(service)||"com.xiaomi.hyperConnect:miLyraShareTransfer".equals(service)||ClipboardFile.supported(service)))listener.pollTransfer();
     if(closed)break;
     if(opened){byte[] next;while((next=outgoing.poll())!=null){
      if(media!=null)media.sendFrame(sdk.encode(next));
@@ -189,7 +192,8 @@ public final class LyraChannel implements AutoCloseable {
     try{active.receive(packet);}catch(SocketTimeoutException timeout){continue;}catch(SocketException stopped){if(closed)break;throw stopped;}
     control.input(data,packet.getLength());lastInbound=now();
    }
-  } finally {if(media!=null)media.socket.close();if(sdk!=null)sdk.close();if(inbound!=null)inbound.close();if(centerIn!=null)for(InboundShare c:centerIn)c.close();close();if(auth!=null)auth.clear();else if(accountAuth!=null)accountAuth.clear();}
+  } finally {
+   if(media!=null)media.socket.close();if(sdk!=null)sdk.close();if(inbound!=null)inbound.close();if(centerIn!=null)for(InboundShare c:centerIn)c.close();close();if(auth!=null)auth.clear();else if(accountAuth!=null)accountAuth.clear();}
  }
  public synchronized void send(byte[] message) throws IOException {
   check();if(!opened||closeDeadline!=0)throw new IOException("桌面通道尚未建立");
@@ -236,6 +240,72 @@ public final class LyraChannel implements AutoCloseable {
  }
  public boolean profileDrained(){
   return CenterChannel.SERVICE.equals(service)&&opened&&child!=null&&outgoing.isEmpty()&&!child.queued();
+ }
+ /** A manual phone refresh uses a short duplex child, not a one-shot
+  * request that tears down the channel before the reciprocal query. */
+ public byte[] refreshPhonePower(byte[] identity,LyraAccountAuth.Identity account,String discoveryId,
+     String model,java.util.function.BooleanSupplier grant)throws Exception{
+  CenterChannel gate=listener.center();
+  if(gate==null||!gate.phonePower()||!gate.active()||!grant.getAsBoolean()||gate.hasInbound()||
+     !verifiedTransport()||finishNetwork)throw new IOException("手机状态通道已变化");
+  class Read implements Listener {
+   final CenterChannel.Exchange exchange=gate.exchange();
+   LyraChannel link;
+   long deadline,release;
+   byte[] sample;
+   boolean queried;
+   boolean valid(){
+    return grant.getAsBoolean()&&listener.center()==gate&&gate.active()&&verifiedTransport()&&!finishNetwork;
+   }
+   public CenterChannel center(){return gate;}
+   public void state(String unused){}
+   public void opened(){deadline=now()+8000;}
+   public void received(byte[] data)throws Exception{
+    try{
+     if(!queried||!valid())return;
+     // This extra path only carries battery. Never dispatch remote
+     // commands on a manual read, even if the peer has a locate grant.
+     boolean reading=CenterChannel.response(CenterChannel.POWER,data)>=0;
+     if(!reading&&!(data.length==3&&data[0]==2&&data[1]==0&&data[2]==(byte)128))return;
+     long time=now();
+     if(time>=deadline)return;
+     byte[] reply=exchange.receive(data,time,System.currentTimeMillis());
+     if(!valid())throw new IOException("设备状态共享已停止");
+     if(reading){
+      if(sample==null){
+       release=time+750;
+       link.profileNote("PHONE_MANUAL_RECEIVED");
+      }
+      sample=data.clone();
+     }else if(reply!=null){
+      link.send(reply);
+      link.profileNote("PHONE_MANUAL_REPLIED");
+     }
+    }finally{Arrays.fill(data,(byte)0);}
+   }
+   public void pollTransfer()throws Exception{
+    if(!valid())throw new IOException("手机状态连接已结束");
+    long time=now();
+    if(time>=deadline)throw new SocketTimeoutException("电量查询超时");
+    if((sample!=null&&time>=release||gate.hasInbound())&&link.profileDrained()){
+     link.close();return;
+    }
+    byte[] packet=exchange.tick(time);
+    if(packet!=null){
+     link.send(packet);
+     if(packet[0]==2)queried=true;
+     link.profileNote(packet[0]==2?"PHONE_MANUAL_QUERY":"PHONE_MANUAL_PUBLISHED");
+    }
+   }
+  }
+  Read read=new Read();
+  try(LyraChannel link=new LyraChannel(CenterChannel.SERVICE,identity,read,new LyraAccountAuth(account),discoveryId,model)){
+   read.link=link;
+   try{link.runCenter(this,read::valid);}
+   catch(PeerClosedException end){if(read.sample==null)throw end;}
+   if(!read.valid()||read.sample==null)throw new IOException("未收到手机电量");
+   return read.sample;
+  }
  }
  public void runCenter(LyraChannel parent,java.util.function.BooleanSupplier grant)throws Exception{
   runCenter(parent,grant,false);
@@ -395,14 +465,25 @@ public final class LyraChannel implements AutoCloseable {
   }
   private String phase="PROFILE_WAIT_ASSOCIATION";
   String failureStage(){return phase;}
-  boolean ready(){
+  private boolean peerDatagram;
+  boolean peerDatagramSeen(){return peerDatagram;}
+  boolean associated(){return readyAt!=0;}
+  boolean ready(boolean center){
    if(readyAt==0||!lane.pending.isEmpty())return false;
-   // Do not delay an already authenticated PC command behind the 400 ms
-   // file-setup grace period. No change to file or HID readiness.
-   return now()>=readyAt||guardedProfile()&&!messages.isEmpty();
+   // Both phone and PC can send a profile command immediately after
+   // association. Only shortcut the file grace period for decoded data;
+   // association and transport ACKs are still mandatory.
+   return now()>=readyAt||center&&!messages.isEmpty();
   }
   boolean drained(){return lane.pending.isEmpty();}
   byte[] take(){return messages.poll();}
+  void ignoreLateDisplayData(){
+   // Wire still acknowledges segments and retries our final pending frame.
+   // Do not decode further application data or let it build a receive queue.
+   lane.sink=packet->{};
+   for(byte[] data:messages)Arrays.fill(data,(byte)0);
+   messages.clear();
+  }
   void send(byte[] data)throws Exception{lane.sendFrame(codec.encode(data));}
   private void receive(byte[] packet)throws Exception{
    if(readyAt==0){
@@ -425,6 +506,7 @@ public final class LyraChannel implements AutoCloseable {
     packet.setLength(bytes.length);
     try{lane.socket.receive(packet);}catch(SocketTimeoutException empty){break;}
     if(!peer.equals(packet.getAddress())||packet.getPort()<1024)continue;
+    peerDatagram=true;
     int len=packet.getLength();
     if(!lane.socket.isConnected()){
      // Do not pin a sender port until the first segment matches the id from
@@ -461,7 +543,11 @@ public final class LyraChannel implements AutoCloseable {
   final byte[] buf=new byte[65507];
   final ByteArrayOutputStream backlog=new ByteArrayOutputStream();
   Secondary(Inet4Address addr,DirectUpgrade.Offer group,Sink sink)throws IOException{
+   this(addr,group,sink,listener.directCapabilities());
+  }
+  private Secondary(Inet4Address addr,DirectUpgrade.Offer group,Sink sink,int radio)throws IOException{
    offer=group;
+   if(radio==0)throw new IOException("当前连接未获准使用临时直连");
    DatagramSocket socket=new DatagramSocket(new InetSocketAddress(addr,0));
    try{
     socket.connect(new InetSocketAddress(group.owner,group.port));socket.setSoTimeout(1);
@@ -480,7 +566,7 @@ public final class LyraChannel implements AutoCloseable {
      }
      backlog.reset();backlog.write(data,off,data.length-off);
     };
-    send(LyraProtocol.request(installationId,deviceName,2,true,listener.wifiCapabilities(),true));
+    send(LyraProtocol.request(installationId,deviceName,2,true,radio,true));
    }catch(IOException|RuntimeException e){socket.close();throw e;}
   }
   public byte[] introduction(int wlanChannel,int groupChannel){
@@ -592,7 +678,13 @@ public final class LyraChannel implements AutoCloseable {
      return;
     }
     if(type==6&&!opened){Map<Integer,Object> f=LyraProtocol.fields(Arrays.copyOfRange(payload,16,payload.length));if(!Long.valueOf(1).equals(f.get(1))||!Long.valueOf(0).equals(f.getOrDefault(3,0L)))throw new IOException("手机拒绝桌面代理通道");peerChannel=((Long)f.getOrDefault(2,0L)).intValue();if(peerChannel<=0)throw new IOException("桌面代理响应缺少对端编号");opened=true;state("桌面业务通道已建立，等待屏幕授权");listener.opened();}
-    else if(type==1){if(!opened||payload.length<28)throw new IOException("未建立的桌面数据通道");int packetLength=((payload[22]&255)<<8)|(payload[23]&255);if(payload[20]!=(byte)0x82||packetLength!=payload.length-20||payload[24]!=0||payload[25]!=0||payload[26]!=0||payload[27]!=1)throw new IOException("暂不支持此桌面业务分片");listener.received(Arrays.copyOfRange(payload,28,payload.length));}
+    else if(type==1){
+     if(!opened||closed)throw new IOException("未建立的代理数据通道");
+     byte[] message;
+     try{message=proxyParts.accept(payload,accountAuth!=null&&ready&&accountAuth.ready(),now());}
+     finally{Arrays.fill(payload,(byte)0);}
+     if(message!=null&&!closed)listener.received(message);
+    }
     else if(type==7)throw new PeerClosedException("手机已断开妙享桌面，点击手机可重新连接");return;
    }
   }
@@ -641,5 +733,5 @@ public final class LyraChannel implements AutoCloseable {
    else{sendFrame(LyraProtocol.userPayload(auth,remoteNetId,LyraProtocol.proxyRequest(localNetId)));state("手机已接受服务，建立桌面控制通道");}
   }else if(message.type==4){throw new PeerClosedException("手机已断开妙享桌面，点击手机可重新连接");}
  }
- @Override public synchronized void close(){closed=true;opened=false;DatagramSocket active=socket;if(active!=null)active.close();outgoing.clear();}
+ @Override public synchronized void close(){closed=true;opened=false;proxyParts.clear();DatagramSocket active=socket;if(active!=null)active.close();outgoing.clear();}
 }

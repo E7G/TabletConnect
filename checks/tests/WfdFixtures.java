@@ -22,7 +22,7 @@ final class WfdFixtures {
     }
     static List<byte[]> pcPackets(byte[] avc,int start){
         ByteBuffer pes=ByteBuffer.allocate(9+avc.length);
-        pes.putInt(0x1e0).putShort((short)(avc.length+3))
+        pes.putInt(0x1e0).putShort((short)(avc.length+3>65535?0:avc.length+3))
             .put(new byte[]{(byte)128,0,0}).put(avc).flip();
         return split(pes,start);
     }

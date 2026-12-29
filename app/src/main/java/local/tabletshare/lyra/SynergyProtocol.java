@@ -12,6 +12,7 @@ public final class SynergyProtocol {
   * proxy/media socket or deliver any data before a foreground grant. */
  public interface Invitation extends LyraChannel.Receiver {
   Gate foreground();
+  default boolean afterDisplay(){return false;}
   void pending(Request request);
  }
  /** One authenticated child only. No peer data, persistence or reusable grant. */
@@ -47,11 +48,15 @@ public final class SynergyProtocol {
   DirectUpgrade.Join direct();
  }
  public interface SystemPad extends Pad, DirectGate {
+  default boolean inputAllowed(){return true;}
+  default boolean exitRequested(){return false;}
+  default PcProjection.Display backgroundDisplay(){return null;}
   default boolean preferLan(){return false;}
   default void lanReady(){throw new IllegalStateException();}
   default LyraChannel.InputWait inputWait(){return null;}
   default DirectUpgrade.Join direct(){return null;}
   default void connected(){}
+  default boolean prepareInput(){return true;}
   default boolean takeBackRequest(){return false;}
   int screenWidth();
   int screenHeight();
@@ -150,8 +155,30 @@ public final class SynergyProtocol {
   }
   // An incoming stream's transport is owned by the parent LAN thread.
   // A notification must never send on that socket from the UI thread.
-  void pollReturn()throws Exception{
-   if(gate instanceof SystemPad&&gate.active()&&((SystemPad)gate).takeBackRequest())returnMouse();
+  synchronized boolean canExitInput(){
+   return !stopped&&shared&&display==null&&gate instanceof SystemPad;
+  }
+  synchronized void exitInput()throws Exception{
+   if(!canExitInput())throw new IllegalStateException();
+   try{
+    returnMouse();
+    sender.send(exitFrame());
+   }finally{
+    stopped=true;shared=false;awaitingInput=false;devices.clear();layouts.clear();
+   }
+  }
+  public synchronized void pollReturn()throws Exception{
+   if(stopped||display!=null||!(gate instanceof SystemPad)||!gate.active()||!((SystemPad)gate).inputAllowed())return;
+   if(awaitingInput&&((SystemPad)gate).prepareInput())acceptInput();
+   if(((SystemPad)gate).takeBackRequest())returnMouse();
+  }
+  private boolean awaitingInput;
+  private void acceptInput()throws Exception{
+   if(stopped||!gate.active())return;
+   awaitingInput=false;
+   shared=true;
+   reply(2,new byte[0]);
+   gate.status("已应答共享请求 · 将鼠标移向平板一侧");
   }
   private final Gate gate;
   private final Sender sender;
@@ -160,6 +187,16 @@ public final class SynergyProtocol {
   private final Map<Integer,PadHid> layouts=new LinkedHashMap<>();
   private final LyraDesktopProtocol.Decoder decoder=new LyraDesktopProtocol.Decoder();
   private PcProjection display;
+  private PcProjection.Display candidate,selected;
+  private java.net.InetAddress displayLocal,displayPeer;
+  // Only InboundShare can offer an already verified, migrated P2P link.
+  void offerDisplay(PcProjection.Display screen,java.net.InetAddress local,java.net.InetAddress peer){
+   if(!(gate instanceof SystemPad)||screen==null||local==null||peer==null||shared||awaitingInput||display!=null)
+    throw new IllegalStateException();
+   candidate=screen;displayLocal=local;displayPeer=peer;
+  }
+  PcProjection.Display selectedDisplay(){return selected;}
+  boolean displayEnded(){return display!=null&&display.ended();}
   public Stream(Gate gate,Sender sender){this.gate=gate;this.sender=sender;}
   void attachDisplay(java.net.InetAddress local,java.net.InetAddress peer){
    display=new PcProjection((PcProjection.Display)gate,local,peer,sender);
@@ -169,9 +206,31 @@ public final class SynergyProtocol {
    decoder.accept(packet,(kind,body)->{
     try{
      if(stopped||!gate.active())return;
-     if(gate instanceof PcProjection.Display){
-      if(kind==53&&display!=null)display.message(body);
+     if(gate instanceof PcProjection.Display||display!=null){
+      if(kind==PcProjection.WIRE_TYPE&&display!=null)display.message(body);
       else if(kind==44)gate.observed(kind,false);
+      return;
+     }
+     if(gate instanceof SystemPad&&kind==PcProjection.WIRE_TYPE){
+      if(candidate!=null&&!shared&&!awaitingInput&&candidate.active()){
+       // Do not launch the Activity on a service hello or HID registration.
+       // Only a validated display negotiation can invoke screen.mode().
+       display=new PcProjection(candidate,displayLocal,displayPeer,sender);
+       display.message(body);
+       if(!display.negotiated())throw new java.io.IOException("缺少投屏请求");
+       selected=candidate;
+       devices.clear();layouts.clear();
+       return;
+      }
+      // Same Lyra service, separate permissions. Never derive an input
+      // grant from a projection or let it upgrade to input later.
+      stopped=true;awaitingInput=false;
+      android.util.Log.i("TabletKeys","DISPLAY_NOT_INPUT");
+      ((SystemPad)gate).ended();
+      return;
+     }
+     if(gate instanceof SystemPad&&!((SystemPad)gate).inputAllowed()){
+      if(kind==44){stopped=true;((SystemPad)gate).ended();}
       return;
      }
      if(gate instanceof Pad && kind==44){control((Pad)gate,body);return;}
@@ -212,9 +271,13 @@ public final class SynergyProtocol {
     pad.status("已应答键鼠注册 · "+(layout==null?"仅标准消息":(layout.mouse()?"鼠标 ":"")+(layout.keys()?"键盘":"")));
    }else if(tag==1 && num(p,1)>=0 && num(p,1)<=3){
     if(devices.isEmpty()){reply(2,number(1,1));return;}
-    shared=true;
-    reply(2,new byte[0]);
-    pad.status("已应答共享请求 · 将鼠标移向平板一侧");
+    // Registration only describes the device. Wait for a real ShareRequest
+    // before the platform opens HID and before acknowledging success.
+    if(pad instanceof SystemPad&&!((SystemPad)pad).prepareInput()){
+     awaitingInput=true;
+     return;
+    }
+    acceptInput();
    }else if(tag==3 && shared && !devices.isEmpty()){
     if(pad instanceof SystemPad && edge.inside)((SystemPad)pad).released();
     edge.enter(payload);atPC=false;

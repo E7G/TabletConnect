@@ -133,6 +133,32 @@ public final class LyraNetworking {
  public static final class SharePresence {
   private volatile boolean center;
   public boolean centerAvailable(){return center;}
+  // Track peer-originated snapshots separately. A delayed response to our
+  // own sync is not evidence that a withdrawn service has restarted.
+  private boolean published;
+  private long missingSince=-1,lastSnapshot=-1;
+  private volatile long restartedAfter=-1;
+  public long centerRestartedAfter(){return restartedAfter;}
+  private void snapshot(boolean present,boolean response,long now){
+   if(now<0)return;
+   if(response){
+    // ACKs can bootstrap a reconnect but cannot override an authoritative
+    // peer list. Keep the worker's live gate and restart history in sync.
+    if(present&&lastSnapshot<0){published=true;center=true;}
+    return;
+   }
+   if(now<lastSnapshot)return;
+   lastSnapshot=now;
+   if(!present){
+    if(published&&missingSince<0)missingSince=now;
+    restartedAfter=-1;
+   }else{
+    if(missingSince>=0&&now-missingSince>=5000)restartedAfter=missingSince;
+    published=true;
+    missingSince=-1;
+   }
+   center=present;
+  }
   private boolean peerPresent,wasLive;
   private long due=-1,lastRefresh=-1;
   private void arm(long now){
@@ -154,7 +180,7 @@ public final class LyraNetworking {
    return true;
   }
  }
- // Return just the supported file capabilities from an authenticated sync.
+ // Return only local labels, never service strings from an authenticated sync.
  public static String shareCapabilities(byte[] payload,int type,String full,String uid)throws Exception{
   return shareCapabilities(payload,type,full,uid,null,0);
  }
@@ -172,10 +198,10 @@ public final class LyraNetworking {
   byte[] device=(byte[])raw;
   verifyDevice(device,type,full,uid);
   java.util.List<byte[]> rows=new java.util.ArrayList<>();LyraProtocol.fields(device,14,rows);
-  boolean list=false,send=false,clipboard=false,cast=false,center=false;
+  boolean list=false,send=false,clipboard=false,cast=false,center=false,complete=true;
   for(byte[] row:rows){
    Map<Integer,Object> field=fields(row);
-   if(!(field.get(1) instanceof byte[])||!(field.get(2) instanceof byte[]))continue;
+   if(!(field.get(1) instanceof byte[])||!(field.get(2) instanceof byte[])){complete=false;continue;}
    String pkg=new String((byte[])field.get(2),StandardCharsets.US_ASCII);
    String name=new String((byte[])field.get(1),StandardCharsets.US_ASCII);
    if("com.xiaomi.mirror".equals(pkg)&&"cast".equals(name))cast=true;
@@ -194,7 +220,10 @@ public final class LyraNetworking {
   // A reply can be delayed or repeat our previous snapshot. It can arm
   // the initial refresh, but only a new peer request may withdraw it.
   if(presence!=null&&(!response||list))presence.observe(list,now);
-  if(presence!=null&&(!response||center))presence.center=center;
+  if(presence!=null&&complete){
+   presence.snapshot(center,response,now);
+  }
+  if(presence!=null)center=presence.centerAvailable();
   String transfer=send?"对端已公布小米互传文件通道":list?"对端已公布小米互传":"对端尚未公布小米互传";
   return transfer+(clipboard?" · 已公布剪贴板服务":"")+(cast?" · 已公布妙享服务":"")+(center?" · 已公布设备状态服务":"");
  }
@@ -255,6 +284,13 @@ public final class LyraNetworking {
  public static byte[] announce(String installationId,String userId,String name,String model,
          LyraAccountAuth.Identity identity,boolean castEnabled,boolean receiving,long version,boolean clipboard,
          boolean pc,java.net.InetSocketAddress local,boolean synergy,boolean direct,boolean center)throws Exception{
+  return announce(installationId,userId,name,model,identity,castEnabled,receiving,version,clipboard,
+      pc,local,synergy,direct,center,false);
+ }
+ public static byte[] announce(String installationId,String userId,String name,String model,
+         LyraAccountAuth.Identity identity,boolean castEnabled,boolean receiving,long version,boolean clipboard,
+         boolean pc,java.net.InetSocketAddress local,boolean synergy,boolean direct,boolean center,
+         boolean notices)throws Exception{
   MessageDigest sha=MessageDigest.getInstance("SHA-256");
   byte[] did=sha.digest(installationId.getBytes(StandardCharsets.UTF_8));
   byte[] uid=sha.digest(userId.getBytes(StandardCharsets.UTF_8));
@@ -269,7 +305,9 @@ public final class LyraNetworking {
    number(10,1),centerStatus(castEnabled&&!pc),centerService(center),pc?shareServices(receiving,true):tabletShare(receiving,SHARE_TAG),clipboardService(clipboard),synergyService(pc&&synergy),
    pc&&clipboard?concat(bytes(14,concat(text(1,"universalClipboard"),text(2,"pcmanager"),bytes(3,new byte[]{1}),number(4,1))),
                         bytes(14,concat(text(1,"universalClipboard"),text(2,"com.xiaomi.hyperConnect"),bytes(3,new byte[]{1}),number(4,1)))):new byte[0],
-   bytes(15,group),number(16,1),text(20,model),number(21,direct&&(pc||receiving)?416:384),text(23,hex(Arrays.copyOf(did,4))),text(24,model),(pc||receiving)?route(local):new byte[0]);
+   PhoneTopic.advertisement(!pc&&notices),
+   bytes(15,group),number(16,1),
+   text(20,model),number(21,direct&&(pc||receiving)?416:384),text(23,hex(Arrays.copyOf(did,4))),text(24,model),(pc||receiving)?route(local):new byte[0]);
   Arrays.fill(uid,(byte)0);
   return concat(new byte[]{0},number(1,1),number(3,1),bytes(5,concat(number(1,1),bytes(2,dev))));
  }

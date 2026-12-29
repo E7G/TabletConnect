@@ -15,6 +15,9 @@ public final class LyraExpressSmoke {
  static void require(boolean ok,String detail){if(!ok)throw new AssertionError(detail);}
  static byte[] unhex(String value){byte[] b=new byte[value.length()/2];for(int i=0;i<b.length;i++)b[i]=(byte)Integer.parseInt(value.substring(i*2,i*2+2),16);return b;}
  interface Checked {void run() throws Exception;}
+ static LyraExpress.Frame reply(String hex)throws IOException{
+  return LyraExpress.parse(LyraExpress.business(0,unhex(hex)));
+ }
  static void rejected(Checked task) throws Exception {try{task.run();throw new AssertionError("Malformed input accepted");}catch(IOException expected){}}
  public static void main(String[] args) throws Exception {
   TransferProofCheck.run();
@@ -37,18 +40,25 @@ public final class LyraExpressSmoke {
   byte[] link=java.util.Base64.getDecoder().decode(Arrays.copyOf(data,data.length-1));
   require(Arrays.equals(link,unhex("0101ffff0000001b000101000001000000110005000000000000000100010000000100")),"single-link descriptor");
   LyraExpress.PcReplies pc=new LyraExpress.PcReplies();
-  rejected(()->pc.accept(unhex("0802")));
+  rejected(()->pc.accept(reply("0802")));
   rejected(()->pc.sent(7));pc.sent(1);
   for(String bad:new String[]{"","08","0808","0803","0805","08021200","080212020802","0802120408011801","08021801"})
-   rejected(()->pc.accept(unhex(bad)));
-  require(pc.accept(unhex("0802"))==2,"two-byte offer response");
-  rejected(()->pc.accept(unhex("0802")));rejected(()->pc.accept(unhex("0808")));
-  pc.sent(7);rejected(()->pc.accept(unhex("080212020801")));
-  require(pc.accept(unhex("0808"))==8,"two-byte completion");
-  rejected(()->pc.sent(1));rejected(()->pc.accept(unhex("0808")));
+   rejected(()->pc.accept(reply(bad)));
+  require(pc.accept(reply("0802"))==2,"two-byte offer response");
+  rejected(()->pc.accept(reply("0802")));rejected(()->pc.accept(reply("0808")));
+  pc.sent(7);rejected(()->pc.accept(reply("080212020801")));
+  require(pc.accept(reply("0808"))==8,"two-byte completion");
+  rejected(()->pc.sent(1));rejected(()->pc.accept(reply("0808")));
   LyraExpress.PcReplies full=new LyraExpress.PcReplies();
-  full.sent(1);require(full.accept(unhex("0802120408011800"))==2,"typed offer");
-  full.sent(7);require(full.accept(unhex("080812020802"))==8,"typed finish");
+  full.sent(1);require(full.accept(reply("0802120408011800"))==2,"typed offer");
+  full.sent(7);require(full.accept(reply("080812020802"))==8,"typed finish");
+  LyraExpress.PcReplies badReason=new LyraExpress.PcReplies();
+  badReason.sent(1);
+  try{badReason.accept(reply("0802120408011a00"));throw new AssertionError("invalid reason");}
+  catch(LyraExpress.Declined e){throw new AssertionError("malformed reply classified as rejection");}
+  catch(IOException expected){}
+  try{badReason.accept(reply("0802120408011801"));throw new AssertionError("negative reply accepted");}
+  catch(LyraExpress.Declined expected){}
   System.out.println("PASS: PC compact and typed responses, reject wrong phase, rejection, replay and ID mismatch");
   byte[] key=new byte[16],file=new byte[700013];new Random(72).nextBytes(file);
   ExecutorService pool=Executors.newSingleThreadExecutor();

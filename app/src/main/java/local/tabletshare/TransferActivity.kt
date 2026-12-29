@@ -67,6 +67,7 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
     private lateinit var link: DirectLink
     private lateinit var discovery: LanDiscovery
     private var sender: LyraSender? = null
+    private var sendNotice:OutgoingNotice?=null
     private var worker: Future<*>? = null
     @Volatile private var generation = 0
     @Volatile private var destroyed = false
@@ -74,10 +75,28 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
     private var receive = false
     private val presenceOwner = Any()
     @Volatile private var incomingPC: ExpressInbox? = null
-    private val pcGate=object: ExpressInbox.Gate {
-        override fun active()= !destroyed && PeerLinks.inbox===this && PeerLinks.receiving &&
-            getSystemService(android.os.PowerManager::class.java).isInteractive &&
-            !getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked
+    private var pcGate:ExpressInbox.Gate?=null
+    private var pcVisit:ExpressInbox.ScreenWindow.Visit?=null
+    private fun armPC():Boolean{
+        val rearm=pcGate!=null&&PeerLinks.inbox===pcGate
+        val armed=QuickReceive.tryManual(rearm){
+            pcVisit?.stop()
+            val visit=QuickReceive.visit()
+            pcVisit=visit
+            pcGate=newPcGate(visit)
+            PeerLinks.inbox=pcGate
+            PeerLinks.receiveMode(presenceOwner,true)
+        }
+        if(!armed){
+            waiting=false
+            radio.stop()
+            fail("其他传输正在进行","未切换到附近接收，请在当前传输结束后再试。")
+        }
+        return armed
+    }
+    private fun newPcGate(visit:ExpressInbox.ScreenWindow.Visit):ExpressInbox.Gate=object: ExpressInbox.Gate {
+        override fun active()= visit.live() && !destroyed && PeerLinks.inbox===this && PeerLinks.receiving &&
+            transferUnlocked() && visit.live()
         override fun storage(transfer:ExpressInbox):PendingBatch.Store<Uri>{
             val task=generation
             return ReceivedDownloads.pending(this@TransferActivity){
@@ -146,13 +165,17 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
         }
     }
     private fun stopPC(){
+        pcVisit?.stop();pcVisit=null
         if(PeerLinks.inbox===pcGate)PeerLinks.inbox=null
+        pcGate=null
         pcOffer?.decide?.invoke(false);pcOffer=null
         val old=incomingPC;incomingPC=null;old?.close()
     }
     private var waiting = false
-    private var scanning = false
-    private var terminal = false
+    private var scanning by mutableStateOf(false)
+    private var terminal by mutableStateOf(false)
+    private var nearbyRequested by mutableStateOf(false)
+    private var nearbyFailed by mutableStateOf(false)
     private var picking = false
     private var permissionPending = false
     private var headline by mutableStateOf("")
@@ -173,7 +196,7 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
     private val network = registerForActivityResult(ActivityResultContracts.RequestPermission()) { allowed ->
         permissionPending = false
         if (!allowed) fail("本地网络权限未开启", "允许本地网络访问后重试")
-        else if (receive) startReceiving() else search()
+        else if (receive) startReceiving() else search(nearbyRequested)
     }
     private fun ensureNetwork(): Boolean {
         if (permissionPending) return false
@@ -258,6 +281,10 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
     private fun complete(title: String, summary: String) { terminal = true; receivingReady = false; working = false; retryVisible = true; stage(title, summary) }
     private fun startReceiving() {
         if (destroyed || busy || waiting || permissionPending || picking) return
+        if(QuickReceive.manualBlocked()){
+            fail("其他传输正在进行","请在当前传输结束后再开启附近接收。")
+            return
+        }
         proofs=emptyList()
         terminal = false; retryVisible = false
         if (!ensureNetwork()) return
@@ -302,36 +329,61 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
         return if (intents.size == 1) intents.single() else Intent.createChooser(intents.first(), "选择图库")
             .putExtra(Intent.EXTRA_INITIAL_INTENTS, intents.drop(1).toTypedArray())
     }
-    private fun search() {
+    private fun search(explicit:Boolean=false) {
         if (destroyed || busy || chosen.isEmpty()) return
+        sendNotice?.hide()
+        sendNotice=null
         proofs=emptyList()
-        if(directed){
-            terminal=false; retryVisible=false; working=false; scanning=false
-            stage("核对所选文件","查看文件清单并确认后才会发送。")
-            return
-        }
+        discovery.stop()
+        devices.clear()
+        terminal=false; retryVisible=false; working=false; scanning=false
+        nearbyRequested=false; nearbyFailed=false
+        if (directed) return
+        val connected=PeerLinks.states.values.any { it.online && PeerLinks.shareRoute(it.target)!=null }
+        if (!SendPicker.discover(directed,chosen.isNotEmpty(),connected,explicit)) return
+        nearbyRequested=true
         if(!ensureNetwork())return
-        terminal = false; retryVisible = false; scanning = true; working = true; devices.clear()
-        stage("正在发现周围的小米设备…", "手机请开启小米互传，电脑先在跨端智联完成同步。")
+        scanning=true
         discovery.start(object : LanDiscovery.Listener {
             override fun found(target: LanDiscovery.Target) {
                 if (destroyed || busy || devices.any { it.id == target.id }) return
-                devices.add(target); stage("选择接收设备", "点选接收方，核对文件后再发送。")
+                devices.add(target)
             }
             override fun lost(target: LanDiscovery.Target) {
                 if (destroyed || busy) return
                 devices.remove(target)
-                if (devices.isEmpty()) stage("正在重新查找手机…", "设备已离开，请确认手机仍在同一 WLAN。")
             }
             override fun status(text: String) {
                 if (destroyed || busy) return
                 if (text.contains("未找到") || text.contains("失败") || text.contains("搜索结束")) {
-                    scanning = false; working = false; retryVisible = true
-                    if (devices.isEmpty() && PeerLinks.states.values.any{ it.online && PeerLinks.shareRoute(it.target)!=null }) stage("选择接收设备","已连接同账号设备 · 点按核对文件")
-                    else if (devices.isEmpty()) stage("暂未发现设备", "在同一 WLAN 开启小米互传，电脑请先连接跨端智联。")
+                    scanning=false
+                    nearbyFailed=text.contains("失败")
                 }
             }
+            override fun interrupted() {
+                if (destroyed || busy) return
+                scanning=false; nearbyFailed=true; devices.clear()
+            }
         })
+    }
+    private fun currentChoice(target:LanDiscovery.Target,ticket:PcSendRoute?):Boolean {
+        val nearby=ticket==null && devices.any { it===target } &&
+            SendPicker.nearby(target.type,directed,target.id in AutoLinks.entries(this),PeerLinks.states[target.id]?.online==true)
+        return SendPicker.valid(ticket,PeerLinks.shareRoute(target),directed,
+            directed && selectedPeer()===target,nearby)
+    }
+    private fun selectRecipient(target:LanDiscovery.Target,ticket:PcSendRoute?) {
+        if(busy || picking || terminal || isFinishing || review!=null) return
+        if(!currentChoice(target,ticket)){
+            toast("设备连接已变化，请重新选择")
+            return
+        }
+        if(chosen.isEmpty()){
+            if(ticket==null || directed)return
+            startActivity(Intent(this,TransferActivity::class.java)
+                .putExtra("mode","send").putExtra(TARGET,ticket.token()))
+            finish()
+        }else review=Review(target,ticket,chosen.toList())
     }
     private fun reviewPeer(target:LanDiscovery.Target) {
         if(busy || chosen.isEmpty() || directed && selectedPeer()!==target)return
@@ -344,8 +396,7 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
         var renamed by remember(item){mutableStateOf(false)}
         val target=item.target
         val phone=item.ticket==null && target.type==1
-        val online=if(phone) !directed && devices.any { it===target }
-            else item.ticket!=null && PeerLinks.shareRoute(target)===item.ticket && (!directed || selectedPeer()===target)
+        val online=currentChoice(target,item.ticket)
         LaunchedEffect(item,online) {
             sources=null;error=null;renamed=false
             if(!online)return@LaunchedEffect
@@ -370,6 +421,7 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
                         files==null -> Text("正在读取文件信息…")
                         else -> {
                             if(phone)Text("附近手机通过局域网发现，未核验同账号身份。请确认接收方。")
+                            else Text("已同步 · "+target.kind)
                             Text("小米互传 · "+files.size+" 个文件 · "+size(files.sumOf { it.size }))
                             if(renamed)Text("同名文件已加编号。下方是发给对方的文件名，原文件不变。")
                             files.forEach { file ->
@@ -392,9 +444,8 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
         if (busy || chosen.isEmpty() || directed && selectedPeer()!==target) return
         val trusted=ticket!=null
         val parent=TextSync.channels[target.id]
-        if(getSystemService(android.app.KeyguardManager::class.java).isDeviceLocked ||
-            (trusted && (parent==null || PeerLinks.shareRoute(target)!==ticket)) ||
-            (!trusted && (target.type!=1 || directed || devices.none { it===target }))){
+        if(!transferUnlocked() ||
+            (trusted && parent==null) || !currentChoice(target,ticket)){
             toast("原连接已结束或设备已锁定，请重新确认")
             return
         }
@@ -403,14 +454,16 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
         val task = ++generation
         val selection = chosen.toList()
         stage("正在发送给 ${target.name}", "正在准备文件…")
-        val active = LyraSender(this) { message ->
-            if (message.contains("文件邀请")) post(task) { detail = "等待对端确认接收…" }
+        val meter=TransferMeter.Sending(selection.size,approved.sumOf{it.size},SystemClock.elapsedRealtime())
+        sendNotice?.hide()
+        sendNotice=if(trusted)OutgoingNotice(this,target.kind,selection.size,meter) else null
+        val active = AndroidSender.create(this) { message ->
+            if (message.contains("文件邀请")) post(task) { meter.invited();detail=meter.status() }
         }
         if(ticket!=null && parent!=null)active.requireSession {
             ticket.live() && TextSync.channels[target.id]===parent && parent.lanEndpoint()!=null
         }
         sender = active
-        val meter=TransferMeter.Sending(selection.size,approved.sumOf{it.size},SystemClock.elapsedRealtime())
         active.progress { n, count ->
             val now=SystemClock.elapsedRealtime()
             post(task){
@@ -436,7 +489,18 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
                 post(task) { cleanup(); proofs=sent; complete("发送完成", "${selection.size} 个文件已发送给 ${target.name}") } }
             catch (_: Exception) {
                 if(target.type==1 && binding!=null)android.util.Log.i("TabletInbox","PHONE_SEND_STOPPED")
-                post(task) { cleanup(); fail("发送未完成", if(trusted) "中断于："+active.computerStep().replace("电脑",target.kind)+"，未收到完整回执。" else "请检查手机是否允许接收，再重试。") }
+                post(task) {
+                    cleanup()
+                    when(active.delivery()){
+                        LyraSender.Delivery.CONFIRMED -> {
+                            proofs=active.proofs()
+                            complete("发送完成","对方已确认接收全部文件。")
+                        }
+                        LyraSender.Delivery.DECLINED -> fail("对方未接受邀请","未发送文件内容。")
+                        LyraSender.Delivery.AWAITING_RECEIPT -> deliveryUncertain()
+                        LyraSender.Delivery.SENDING -> fail("发送未完成", if(trusted) "中断于："+active.computerStep().replace("电脑",target.kind)+"，未收到完整回执。" else "请检查手机是否允许接收，再重试。")
+                    }
+                }
             }
             finally { active.close() }
         }
@@ -480,6 +544,7 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
                     })
                     post(task) { cleanup(); complete("已接收 ${saved.size} 个文件", "已保存到 Download 文件夹。") }
                 } catch (_: FileTransfer.FilesSavedButUnconfirmedException) { post(task) { cleanup(); complete("文件已保存到 Download", "手机尚未确认完成，请勿重复接收。") } }
+                catch (_: PendingBatch.PublicationUnknown) { post(task) { cleanup(); fail("保存结果待确认", "请先查看 Download，避免重复接收。") } }
                 catch (_: ReceivedDownloads.SaveException) { post(task) { cleanup(); fail("文件保存或校验失败", "请检查设备剩余空间，再重新接收。") } }
                 catch (_: FileTransfer.RejectedException) { post(task) { cleanup(); complete("已拒绝接收", "没有向这台平板传输文件。") } }
                 catch (_: Exception) { post(task) { cleanup(); fail("接收未完成", "请在手机上重新发送。") } }
@@ -501,21 +566,61 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
     override fun status(message: String) {
         if (destroyed || terminal) return
         if (!busy && receive && waiting && message.startsWith("等待接收：")) {
-            PeerLinks.inbox=pcGate;PeerLinks.receiveMode(presenceOwner,true); waiting = true; receivingReady = true; working = false; stage("等待接收…", "请保持此页打开，在对端的小米互传中选择这台平板。") }
+            if(!receivingReady&&!armPC())return
+            waiting = true; receivingReady = true; working = false; stage("等待接收…", "请保持此页打开，在对端的小米互传中选择这台平板。") }
         else if (!busy && receive && listOf("disabled", "unavailable", "denied", "failed").any(message::contains)) { waiting = false; fail("接收暂时不可用", "请确认蓝牙和 Wi-Fi已开启，再重试。") }
     }
     override fun peer(device: BluetoothDevice, name: String, five: Boolean) = Unit
-    private fun cleanup() {
+    private fun deliveryUncertain() = fail("接收结果待确认","对方已确认全部文件流，但未收到最终回执。请先在对方设备查看文件，避免重复发送。")
+    private fun stopTransfer(){
+        if(!busy)return
+        val sending=sender
+        if(sending?.delivery()==LyraSender.Delivery.CONFIRMED)return
+        cleanup(cancelled=true)
+        when(sending?.delivery()){
+            LyraSender.Delivery.AWAITING_RECEIPT -> deliveryUncertain()
+            LyraSender.Delivery.CONFIRMED -> {
+                proofs=sending.proofs()
+                complete("发送完成","对方已确认接收全部文件。")
+            }
+            else -> fail("传输已停止", "可以重新选择文件或接收。")
+        }
+    }
+    private fun cleanup(cancelled:Boolean=false) {
+        stopDialog=false
         stopPC()
         PeerLinks.receiveMode(presenceOwner,false)
-        generation++; sender?.close(); sender = null; discovery.stop(); radio.stop(); link.close()
+        generation++
+        sender?.let { active ->
+            active.close()
+            sendNotice?.finish(active.delivery(),cancelled)
+        }
+        sender = null; discovery.stop(); radio.stop(); link.close()
         if (!destroyed) link = DirectLink(this)
         worker?.cancel(true); worker = null; answer?.invoke(false); offer = null; answer = null
         busy = false; waiting = false; scanning = false; receivingReady = false; working = false
     }
-    override fun onResume() { super.onResume(); if (!::radio.isInitialized) return; if (receive && !busy && !terminal && !waiting && !picking && !permissionPending) startReceiving(); else if (!receive && !busy && !terminal && chosen.isNotEmpty() && !scanning && !picking) search() }
+    override fun onStart(){
+        super.onStart()
+        sendNotice?.hide()
+    }
+    override fun onResume() {
+        super.onResume()
+        if(!::radio.isInitialized || busy || terminal || picking)return
+        if(receive && waiting && receivingReady && pcVisit?.live()==false && PeerLinks.inbox===pcGate)
+            armPC()
+        else if(receive && !waiting && !permissionPending)startReceiving()
+        else if(!receive && chosen.isNotEmpty() && !scanning && !permissionPending)search(nearbyRequested)
+    }
     override fun onStop() { super.onStop()
         review=null
+        val active=sender
+        if(active!=null && busy && !terminal && !isFinishing && !isChangingConfigurations){
+            val task=generation
+            sendNotice?.background {
+                if(!destroyed && generation==task && sender===active)stopTransfer()
+            }
+        }
         if(incomingPC!=null){cleanup();fail("已停止电脑收件","请在前台接收并确认文件。")}else stopPC()
         PeerLinks.receiveMode(presenceOwner,false); receivingReady = false; if (!busy && !picking && !permissionPending) { if (waiting) { radio.stop(); waiting = false }; if (scanning) { discovery.stop(); scanning = false; working = false } } }
     override fun onSaveInstanceState(outState: Bundle) { super.onSaveInstanceState(outState); outState.putStringArrayList("selection", ArrayList(chosen.map(Uri::toString))) }
@@ -529,7 +634,10 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
             PageTitle(if (receive) "接收文件" else "发送文件", back = { if (busy) stopDialog = true else if(directed) returnToCenter() else finish() }, actions = {
                 if (!receive && selectedCount > 0 && !expired) ChooseFilesButton(enabled = !busy, onClick = { changeDialog = true })
             })
-            PageContent {
+            if(!receive && !working && !busy && !terminal && !expired) {
+                SendPanel(selected,selectedCount,devices.toList(),nearbyRequested,scanning,nearbyFailed,
+                    choose=::chooseFiles,select=::selectRecipient,findNearby={search(true)})
+            } else PageContent {
                     Card(insideMargin = PaddingValues(24.dp)) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             if(selected!=null && !busy && !terminal) Text("接收方 · "+selected.name, color=androidx.compose.material3.MaterialTheme.colorScheme.primary)
@@ -547,28 +655,17 @@ class TransferActivity : ComponentActivity(), NearbyRadio.Listener {
                         }
                     }
                     if (expired) ActionButton("返回设备中心",true,modifier=Modifier.fillMaxWidth()){returnToCenter()}
-                    if (!receive && !expired && selectedCount == 0) {
-                        ActionButton("从图库选择", true, modifier = Modifier.fillMaxWidth()) { chooseFiles(true) }
-                        ActionButton("从文件选择", modifier = Modifier.fillMaxWidth()) { chooseFiles(false) }
-                    }
-                    if (!receive && !busy && !terminal && selectedCount>0) {
-                        if(directed) {
-                            if(selected!=null)ActionButton("核对并发送",true,modifier=Modifier.fillMaxWidth()) {reviewPeer(selected)}
-                        }else PeerLinks.states.values.filter { it.online && PeerLinks.shareRoute(it.target)!=null }.forEach { state ->
-                            ActionRow(state.target.kind+" · "+state.target.name,"小米互传 · 核对 $selectedCount 个文件") { reviewPeer(state.target) }
-                        }
-                    }
-                    if (!receive && !directed && !busy && !terminal) devices.filter { it.type==1 && PeerLinks.states[it.id]?.online!=true }.forEach { device ->
-                        ActionRow(device.name, "附近手机 · 核对 $selectedCount 个文件") { review=Review(device,null,chosen.toList()) }
-                    }
                     if (directed && retryVisible) ActionButton("返回设备中心",true,modifier=Modifier.fillMaxWidth()){returnToCenter()}
-                    if (!directed && retryVisible) ActionButton(if (receive) "继续接收" else "重新搜索", modifier = Modifier.fillMaxWidth()) { if (receive) startReceiving() else search() }
+                    if (!directed && retryVisible) ActionButton(if (receive) "继续接收" else "重新选择接收方", modifier = Modifier.fillMaxWidth()) { if (receive) startReceiving() else search() }
                     if (busy) ActionButton("停止传输", modifier = Modifier.fillMaxWidth()) { stopDialog = true }
             }
         }
         review?.let { ReviewDialog(it) }
         if (changeDialog) SourceDialog(onDismiss = { changeDialog = false }, gallery = { changeDialog = false; chooseFiles(true) }, files = { changeDialog = false; chooseFiles(false) })
-        if (stopDialog) ConfirmDialog("停止当前传输？", "当前文件尚未传完。", "停止", "继续传输", onDismiss = { stopDialog = false }, onConfirm = { stopDialog = false; cleanup(); terminal = true; fail("传输已停止", "可以重新选择文件或接收。") })
+        if (stopDialog && busy) ConfirmDialog("停止当前传输？", "停止不会删除对方已经保存的文件。", "停止", "继续传输", onDismiss = { stopDialog = false }, onConfirm = {
+            stopDialog=false
+            stopTransfer()
+        })
         pcOffer?.let { PcFileDialog(it) }
         offer?.let { invite -> ConfirmDialog("接收文件？", "${invite.displayName} 想发送给你\n\n${invite.name}\n${invite.count} 个文件 · ${size(invite.size)}", "接收", "拒绝", onDismiss = { answer?.invoke(false) }, onConfirm = { answer?.invoke(true) }) }
     }

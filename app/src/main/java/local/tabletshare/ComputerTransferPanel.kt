@@ -15,6 +15,7 @@ import kotlinx.coroutines.*
 import local.tabletshare.account.CredentialStore
 import local.tabletshare.account.PairingIdentity
 import local.tabletshare.lyra.LanDiscovery
+import local.tabletshare.lyra.AndroidSender
 import local.tabletshare.lyra.LyraSender
 import java.io.ByteArrayInputStream
 import java.security.MessageDigest
@@ -43,9 +44,12 @@ internal fun computerIdentity(context: Context,peer: LanDiscovery.Target,pin:Str
         dismissButton={TextButton(onClick={confirm=false}){Text("取消")}})
     if(mode==1||mode==2)LaunchedEffect(peer,mode){
         val pin=PeerLinks.pinned(peer)
-        if(pin==null){info="需要已验证的电脑";mode=0;return@LaunchedEffect}
+        val ticket=PeerLinks.route(peer)
+        val parent=TextSync.channels[peer.id]
+        if(pin==null||ticket==null||parent==null){info="需要已验证的电脑";mode=0;return@LaunchedEffect}
         val probe=mode==1
-        val transfer=LyraSender(context){}
+        val transfer=AndroidSender.create(context){}
+        transfer.requireSession { ticket.live() && TextSync.channels[peer.id]===parent && parent.lanEndpoint()!=null }
         // Keep the same synthetic fixture across retries and in-place builds.
         val prefs=context.getSharedPreferences("transfer_fixture",Context.MODE_PRIVATE)
         val id=if(probe) "00000000" else prefs.getString("marker",null)?.takeIf {
@@ -71,6 +75,8 @@ internal fun computerIdentity(context: Context,peer: LanDiscovery.Target,pin:Str
             }
             val code=Regex("（(-?[0-9]{1,10})）").find(result?.exceptionOrNull()?.message.orEmpty())?.groupValues?.get(1)
             info=when {
+                transfer.delivery()==LyraSender.Delivery.DECLINED -> "电脑未接受邀请，未发送文件内容"
+                transfer.delivery()==LyraSender.Delivery.AWAITING_RECEIPT -> "未收到最终回执，请先在电脑查看 "+fileName+"，避免重复发送"
                 result==null -> "电脑互传超时 · "+transfer.computerStep()
                 result.isFailure -> "电脑互传中断 · "+transfer.computerStep()+(if(code==null)"" else " · 状态 "+code)+(if(probe)"" else " · "+fileName)
                 probe -> "电脑已完成 Express 握手，未发送文件"
@@ -85,7 +91,7 @@ internal fun computerIdentity(context: Context,peer: LanDiscovery.Target,pin:Str
         incoming=null
         if(granted && selected!=null && selected.current()){
             info="已授权，正在刷新电脑连接。同步后请查看自动收件状态。"
-            if(PeerLinks.synergy==null && PeerLinks.lanInbox==null && !PeerLinks.receiving && TextSync.current==null)
+            if(PeerLinks.synergy==null && PeerLinks.lanInbox==null && !PeerLinks.receiving && TextSync.current==null && !QuickReceive.manualBlocked())
                 selected.channel.close()
         }else info=if(granted)"电脑连接已变，请重新选择。" else "未授权附近的设备，仍可使用局域网接收。"
     }
@@ -95,9 +101,10 @@ internal fun computerIdentity(context: Context,peer: LanDiscovery.Target,pin:Str
         else LanFileOffer(source,directMode=mode==4){message,items->info=message;receipts=items;incoming=null;mode=0}
         return
     }
+    if(mode==0)AutoReceiveCard(inDialog=true)
     if(mode==0)Text(when{
         pc==null||!pc.current() -> "等待电脑同步，暂不能接收。"
-        QuickReceive.stopIntent()!=null -> "正在收件，可在设备中心或通知中查看进度。"
+        QuickReceive.inProgress -> "自动收件进行中，关闭此页不会中断。"
         TextSync.current!=null||PeerLinks.synergy!=null||PeerLinks.lanInbox!=null||PeerLinks.receiving ->
             "请先结束正在使用的收件或键鼠共享。"
         automatic -> "自动收件已开启。平板亮屏解锁时，在电脑右键文件 → 小米互传即可，无需打开此页。若没有响应，可改用手动接收。"
@@ -106,10 +113,10 @@ internal fun computerIdentity(context: Context,peer: LanDiscovery.Target,pin:Str
     },style=MaterialTheme.typography.bodyMedium)
     if(mode==0)Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
         FilledTonalButton(onClick={TransferActivity.forPeer(context,peer)}) { Text("发送到电脑") }
-        Button(enabled=TextSync.current==null&&PeerLinks.synergy==null&&QuickReceive.cancelAction==null,onClick={
+        Button(enabled=TextSync.current==null&&PeerLinks.synergy==null&&!QuickReceive.inProgress,onClick={
             when{
                 pc==null || !pc.current() -> info="等待电脑完成验证"
-                QuickReceive.stopIntent()!=null -> info="已有一批文件正在接收"
+                QuickReceive.manualBlocked() -> info="已有传输任务，未切换收件方式。"
                 !PcDirect.permitted(context) -> {incoming=pc;nearby.launch(PcDirect.permission)}
                 PcDirect.capabilities(context)==0 -> info="请检查 Wi-Fi 及系统直连支持"
                 else -> {receipts=emptyList();incoming=pc;mode=4}
@@ -118,10 +125,14 @@ internal fun computerIdentity(context: Context,peer: LanDiscovery.Target,pin:Str
     }
     if(info.isNotEmpty())Text(info,style=MaterialTheme.typography.bodyMedium)
     TransferProofs(receipts,received=true)
-    Row {
+    var diagnostics by remember(peer){mutableStateOf(false)}
+    if(mode==0)TextButton(onClick={diagnostics=!diagnostics}){
+        Text(if(diagnostics)"收起互传诊断" else "更多接收方式与诊断")
+    }
+    if(diagnostics||mode!=0)Column {
         if(mode==0) {
-            TextButton(enabled=TextSync.current==null&&pc!=null&&QuickReceive.cancelAction==null,onClick={
-                if(QuickReceive.stopIntent()==null&&pc?.current()==true){
+            TextButton(enabled=TextSync.current==null&&pc!=null&&!QuickReceive.inProgress,onClick={
+                if(!QuickReceive.manualBlocked()&&pc?.current()==true){
                     receipts=emptyList();incoming=pc;mode=3
                 }
             }) { Text("局域网接收") }

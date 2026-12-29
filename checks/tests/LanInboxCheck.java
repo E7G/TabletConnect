@@ -10,6 +10,7 @@ import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import javax.crypto.Cipher;
+import local.tabletshare.FileTransfer;
 import static local.tabletshare.lyra.LyraProtocol.*;
 import static local.tabletshare.lyra.LyraExpress.*;
 import static local.tabletshare.lyra.InboxCheck.ok;
@@ -26,11 +27,11 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  private final byte[] mediaKey=new byte[32];
  private final InetAddress loop;
  private final File folder;
- private final DatagramSocket udp;
+ private DatagramSocket udp;
  private final LyraChannel link;
  private final InboundShare server;
  private LyraChannel.Receiver activeReceiver=this;
- private final DirectLoop direct;
+ private DirectLoop direct;
  @Override public boolean directEnabled(){return direct!=null;}
  private final DirectUpgrade.Background background=new DirectUpgrade.Background();
  @Override public DirectUpgrade.Join direct(){
@@ -38,6 +39,11 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  }
  private volatile boolean confirmed,saved,ended;
  private BigBatch big;
+ private boolean productionWriter;
+ private enum BreakAt { TCP_EOF, SENDER_CANCEL, UNCERTAIN_PUBLISH, LOCK_WRITE, LOCK_READBACK }
+ private BreakAt breakAt;
+ private final CountDownLatch partialWritten=new CountDownLatch(1);
+ private int discarded;
  private static final class BigBatch {
   final String[] names={"block-128MiB.bin",FILE,"多文件-验证.txt",EMPTY};
   final long[] sizes={128L<<20,DATA.length,137,0};
@@ -59,6 +65,33 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    if(i==1)return DATA;
    byte[] b=new byte[(int)Math.min(BLOCK,sizes[i]-offset)];
    generator.nextBytes(b);return b;
+  }
+  // Regenerate the same reference bytes without materializing a second
+  // 128 MiB file or relying on the chunk sizes chosen by the sender.
+  FileTransfer.Source source(int i){
+   return new FileTransfer.Source(names[i],null,sizes[i],()->new InputStream(){
+    final Random generator=new Random(124+i);
+    long offset;
+    byte[] bytes;
+    int cursor;
+    @Override public int read(byte[] out,int start,int length){
+     Objects.checkFromIndexSize(start,length,out.length);
+     if(length==0)return 0;
+     if(offset==sizes[i])return -1;
+     if(bytes==null||cursor==bytes.length){
+      bytes=block(i,offset,generator);
+      cursor=0;
+     }
+     int take=Math.min(length,bytes.length-cursor);
+     System.arraycopy(bytes,cursor,out,start,take);
+     cursor+=take;offset+=take;
+     return take;
+    }
+    @Override public int read(){
+     byte[] one=new byte[1];
+     return read(one,0,1)==1?one[0]&255:-1;
+    }
+   });
   }
   String hex(byte[] hash){
    StringBuilder s=new StringBuilder();
@@ -86,13 +119,27 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  private boolean loseOneAck;
  private int awaitingRetry=-1;
  private int retries;
- private boolean live=true;
- public boolean active(){return live;}
+ private volatile boolean live=true;
+ private final ExpressInbox.ScreenWindow<ExpressInbox> screen=new ExpressInbox.ScreenWindow<>();
+ private ExpressInbox.ScreenWindow.Epoch epoch=screen.epoch();
+ private ExpressInbox.ScreenWindow.Visit foreground;
+ // No channel poll between the two events: the worker can be busy
+ // parsing an invitation or reading a block while the UI is paused.
+ private void lockAndRestore(){
+  live=false;
+  screen.revoke();
+  live=true;
+ }
+ public boolean active(){return live&&(foreground!=null?foreground.live():screen.valid(epoch));}
  public PendingBatch.Store<File> storage(ExpressInbox job){
   ok(confirmed&&active()&&!saved);
   return new PendingBatch.Store<File>(){
    public void checkGrant(){if(!confirmed||!active())throw new IllegalStateException();}
-   public long available(){return folder.getUsableSpace();}
+   public long available(){
+    if(batch==Batch.NO_VOLUME)return -1;
+    if(batch==Batch.LOW_SPACE)return (16L<<20)+DATA.length-1;
+    return folder.getUsableSpace();
+   }
    public File insert(String name)throws IOException{
     File f=new File(folder,name);
     ok(f.getParentFile().equals(folder)&&f.createNewFile());
@@ -102,18 +149,23 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    public InputStream read(File row)throws IOException{return Files.newInputStream(row.toPath());}
    public void publish(List<File> files)throws IOException{
     ok(!saved&&confirmed&&active()&&(batch==null||batch==Batch.GOOD));
+    if(breakAt==BreakAt.UNCERTAIN_PUBLISH)throw new PendingBatch.PublicationUnknown(new IOException());
+    ok(breakAt==null);
     if(big!=null)big.checkPublished(files);
     else{
      ok(files.size()==(batch==null?1:2)&&files.get(0).getName().equals(FILE));
      ok(Arrays.equals(DATA,Files.readAllBytes(files.get(0).toPath())));
-     if(batch!=null)ok(files.get(1).getName().equals(EMPTY)&&Files.size(files.get(1).toPath())==0);
+     if(batch!=null)ok(files.get(1).getName().equals(localEmpty())&&Files.size(files.get(1).toPath())==0);
     }
     for(File f:files)Files.delete(f.toPath());
     saved=true;
    }
-   public void discard(File file)throws IOException{ok(!saved);Files.delete(file.toPath());}
+   public void discard(File file)throws IOException{ok(!saved);Files.delete(file.toPath());discarded++;}
   };
  }
+ private int joinErrors;
+ public void directUnavailable(){joinErrors++;}
+ public boolean allowRetryHello(){return !retryDisabled&&foreground==null&&active()&&directEnabled();}
  private int missed;
  private int stalled;
  private final List<ExpressInbox.Stage> stages=new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -123,8 +175,10 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  public void status(String s){step=s;}
  private static final String FILE="TC-OSS-CHECK-1234ABCD.txt",EMPTY="空 文件.txt";
  private static final String EMPTY_SHA="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
- private enum Batch { GOOD, BAD_SECOND, WRONG_NAME, DECLINE, CANCEL, WRONG_ID, BAD_JOB }
+ private enum Batch { GOOD, BAD_SECOND, WRONG_NAME, DECLINE, CANCEL, WRONG_ID, BAD_JOB, NO_VOLUME, LOW_SPACE }
  private volatile Batch batch;
+ private boolean sameName;
+ private String localEmpty(){return sameName?"TC-OSS-CHECK-1234ABCD (1).txt":EMPTY;}
  private volatile boolean asked;
  private enum Finish { NORMAL, PAUSE, LOST_DURING_COMMIT, LOST_AFTER_SEND, USER_CANCEL, LOST_THEN_CANCEL }
  private boolean cancelSave(){return scenario==Finish.USER_CANCEL||scenario==Finish.LOST_THEN_CANCEL;}
@@ -135,6 +189,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  private volatile boolean unconfirmed;
  private boolean skipReceiptAck;
  public boolean approve(ExpressInbox job,String peer,List<ExpressInbox.Entry> items,long total){
+  ok(active()&&screen.admit(epoch,job,"fixture"));
   if(big!=null){
    ok(!asked&&!saved&&peer.equals("pc")&&total==big.total&&items.size()==4&&folder.list().length==0);
    for(int i=0;i<4;i++)ok(items.get(i).name.equals(big.names[i])&&items.get(i).size==big.sizes[i]);
@@ -142,7 +197,8 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   }
   ok(!asked&&!saved&&peer.equals("pc")&&total==DATA.length&&items.size()==(batch==null?1:2));
   ok(items.get(0).name.equals(FILE)&&items.get(0).size==DATA.length);
-  if(batch!=null)ok(items.get(1).name.equals(EMPTY)&&items.get(1).size==0);
+  if(batch!=null)ok(items.get(1).name.equals(localEmpty())&&items.get(1).size==0&&
+      items.get(1).renamed()==sameName&&!items.get(0).renamed());
   try{items.clear();throw new AssertionError("mutable invitation");}catch(UnsupportedOperationException expected){}
   ok(folder.list().length==0);
   asked=true;
@@ -151,6 +207,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
  public void progress(ExpressInbox job,long n,long total){
   ok(confirmed&&n<=total);
   if(big!=null){ok(big.written<n&&total==big.total);big.written=n;}
+  if(big!=null&&n>=big.sizes[2]+(4L<<20))partialWritten.countDown();
  }
  public void verifying(ExpressInbox job,long n,long total){
   if(scenario==Finish.LOST_DURING_COMMIT){
@@ -159,6 +216,10 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    ok(!server.idleExpired(now,now-65_000));
   }
   if(big!=null){ok(big.verified<=n&&n<=total&&big.written==total&&!saved);big.verified=n;}
+  if(breakAt==BreakAt.LOCK_READBACK&&n>=(4L<<20)){
+   ok(active()&&screen.current()==job);
+   lockAndRestore();
+  }
  }
  public void saving(ExpressInbox job){
   if(pauseSave()){
@@ -174,6 +235,9 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   ok(!saved&&confirmed&&active()&&(batch==null||batch==Batch.GOOD));
  }
  public void published(ExpressInbox job,List<TransferProof> proofs){
+  // The real invitation has no field 4; compare independent proof
+  // values here instead of claiming the sender provided a manifest hash.
+  for(TransferProof proof:proofs)ok(proof.senderMatched==!productionWriter);
   if(big!=null){
    ok(saved&&proofs.size()==4);
    for(int i=0;i<4;i++){
@@ -187,11 +251,15 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   ok(proof.name.equals(FILE)&&proof.size==88&&proof.sha256.equals(SHA));
   if(batch!=null){
    TransferProof second=proofs.get(1);
-   ok(second.name.equals(EMPTY)&&second.size==0&&second.sha256.equals(EMPTY_SHA));
+   ok(second.name.equals(localEmpty())&&second.size==0&&second.sha256.equals(EMPTY_SHA));
   }
  }
  public void finished(ExpressInbox job,String s,boolean good){
+  if(asked)ok(screen.release(job));
   ok(!ended&&saved==good&&folder.list().length==0);
+  ok(job.publicationUnknown()==(breakAt==BreakAt.UNCERTAIN_PUBLISH));
+  if(job.publicationUnknown())ok(!good&&s.equals(PendingBatch.PublicationUnknown.MESSAGE));
+  if(breakAt!=null)ok(!good&&!job.receiptPending()&&!s.contains("电脑"));
   unconfirmed=job.receiptPending();
   ok(unconfirmed==s.contains("回执送达状态未知"));
   if(unconfirmed)ok(s.contains("已校验并保存")&&s.contains("无需重发"));
@@ -201,19 +269,31 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   this(parent,null);
  }
  private LanInboxCheck(LyraAccountAuth parent,DirectLoop path)throws Exception{
+  this(parent,path,null);
+ }
+ private LanInboxCheck(LyraAccountAuth parent,DirectLoop path,Path sandbox)throws Exception{
   direct=path;
   loop=InetAddress.getByName("127.0.0.1");
-  folder=Files.createTempDirectory("tabletconnect-check").toFile();
+  folder=(sandbox==null?Files.createTempDirectory("tabletconnect-local-check"):
+      Files.createTempDirectory(sandbox,"receipt-")).toFile();
   udp=new DatagramSocket(0,loop);udp.setSoTimeout(8);
   LyraChannel.Listener listener=new LyraChannel.Listener(){
    public void state(String s){} public void opened(){} public void received(byte[] b){throw new AssertionError();}
    public int wifiCapabilities(){return direct==null?0:DirectUpgrade.clientCapabilities(true);}
+   public int directCapabilities(){
+    return live&&direct!=null&&direct.joins==1&&direct.closures==0?wifiCapabilities():0;
+   }
    public int wlanChannel(InetAddress local){ok(local.equals(loop));return direct==null?0:44;}
   };
   link=new LyraChannel("00150323",new byte[0],listener,parent,"fixture","Test Pad");
   if(path!=null){
    path.owner=this;
-   server=new InboundShare(link,parent,4,loop,loop,"pc","local.test",replies::add,path);
+   server=new InboundShare(link,parent,4,loop,loop,"pc","local.test",packet->{
+        if(overlap==Overlap.JOIN_SEND_ERROR&&stages.contains(ExpressInbox.Stage.PC_JOIN_FAILED))
+         throw new IOException("simulated unavailable release path");
+        replies.add(packet);
+       },
+       (local,offer,sink)->direct.open(local,offer,sink));
   }else server=new InboundShare(link,parent,4,loop,loop,"pc","local.test",replies::add);
  }
  private byte[] nextReply(){
@@ -221,12 +301,29 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   return replies.remove();
  }
  private void handle(byte[] b){ok(server.handle(b,activeReceiver));}
- private String incomingService(){return activeReceiver instanceof PcProjection.Display?SynergyProtocol.SERVICE:SERVICE;}
+ private String incomingService(){return activeReceiver instanceof SynergyProtocol.Invitation||activeReceiver instanceof PcProjection.Display?SynergyProtocol.SERVICE:SERVICE;}
+ private int childId=FULL;
+ private boolean preannounced;
+ private enum Overlap {
+  NONE, NEXT, EXPIRED, REVOKED, LOCKED,
+  JOIN_AGAIN, JOIN_PHONE, JOIN_TABLET, JOIN_EXPIRED, JOIN_MANUAL, JOIN_OPT_OUT, JOIN_NO_OFFER,
+  JOIN_FAIL, JOIN_SEND_ERROR, JOIN_RACE, JOIN_TIMEOUT, JOIN_CANCEL, JOIN_LOCK, FOREGROUND_EXIT, FOREGROUND_LOCK, LOW_SPACE, NO_VOLUME,
+  DETACHED, DETACHED_EXPIRED, DETACHED_REVOKED, DETACHED_CANCEL;
+  boolean initialJoin(){return name().startsWith("JOIN_");}
+  boolean earlyRetry(){return this==JOIN_AGAIN||this==JOIN_PHONE||this==JOIN_TABLET;}
+  boolean timeout(){return this==JOIN_TIMEOUT||this==JOIN_NO_OFFER;}
+  boolean storageFailure(){return this==LOW_SPACE||this==NO_VOLUME;}
+  boolean foreground(){return this==FOREGROUND_EXIT||this==FOREGROUND_LOCK;}
+  boolean interruptedBeforeOffer(){return this==LOCKED||foreground();}
+  boolean afterClose(){return name().startsWith("DETACHED");}
+  boolean handedOff(){return this==NEXT||this==DETACHED||earlyRetry();}
+ }
+ private Overlap overlap=Overlap.NONE;
  private void authenticate(LyraAccountAuth pc)throws Exception{
-  handle(logicalRequest(incomingService(),48,pc.accountFeature(),FULL));
+  if(!preannounced)handle(logicalRequest(incomingService(),48,pc.accountFeature(),childId));
   ok(logicalMessage(nextReply()).type==5);
-  handle(authFrame(pc.start(),128,FULL));pc.accept(logicalMessage(nextReply()).authData);
-  handle(authFrame(pc.nextHandshake(),128,FULL));pc.accept(logicalMessage(nextReply()).authData);
+  handle(authFrame(pc.start(),128,childId));pc.accept(logicalMessage(nextReply()).authData);
+  handle(authFrame(pc.nextHandshake(),128,childId));pc.accept(logicalMessage(nextReply()).authData);
   ok(pc.ready());
  }
  private byte[] preferDirect(LyraAccountAuth pc,byte[] user)throws Exception{
@@ -290,7 +387,15 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   DirectLoop()throws IOException{carrier.setSoTimeout(10);}
   final Inet4Address client=(Inet4Address)InetAddress.getByName("192.168.49.2");
   public void begin(DirectUpgrade.Offer o){ok(o.owner.isSiteLocalAddress()&&++joins==1);}
-  public Inet4Address poll(){ok(joins==1&&closures==0);return client;}
+  boolean failedInPoll;
+  public String failure(){return owner.overlap.earlyRetry()||owner.overlap==Overlap.JOIN_EXPIRED||
+      owner.overlap==Overlap.JOIN_MANUAL||owner.overlap==Overlap.JOIN_OPT_OUT||
+      owner.overlap==Overlap.JOIN_FAIL||owner.overlap==Overlap.JOIN_SEND_ERROR||failedInPoll?"simulated formation failure":null;}
+  public Inet4Address poll()throws IOException{
+   ok(joins==1&&closures==0);
+   if(owner.overlap==Overlap.JOIN_RACE){failedInPoll=true;throw new IOException("join stopped");}
+   return client;
+  }
   public int groupChannel(){return 149;}
   public void close(){closures++;}
   public InboundShare.Physical open(Inet4Address local,DirectUpgrade.Offer o,LyraChannel.Sink sink)throws IOException{
@@ -298,11 +403,23 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    DirectUpgrade.Offer fixture=new DirectUpgrade.Offer(o.ssid,o.passphrase,loop,o.port,o.server);
    return owner.link.new Secondary(loop,fixture,sink);
   }
+  void expectNoReply()throws Exception{
+   for(int i=0;i<6;i++){
+    owner.server.poll(owner.activeReceiver);
+    ok(closures==0&&owner.server.usingSocket());
+    DatagramPacket p=new DatagramPacket(new byte[4096],4096);
+    try{carrier.receive(p);}catch(SocketTimeoutException empty){continue;}
+    ok(p.getLength()>=24&&p.getData()[4]==82);
+   }
+  }
   void sendControl(byte[] frame)throws IOException{
    byte[] b=segment(frame,0,sent++,next);
    carrier.send(new DatagramPacket(b,b.length));
   }
   byte[] readControl()throws Exception{
+   return readControl(true);
+  }
+  byte[] readControl(boolean acknowledge)throws Exception{
    long deadline=System.nanoTime()+3_000_000_000L;
    while(System.nanoTime()<deadline){
     owner.server.poll(owner.activeReceiver);
@@ -316,16 +433,29 @@ final class LanInboxCheck implements ExpressInbox.Gate {
     byte[] ack=ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN)
         .putInt(b.getInt(0)).put((byte)82).put((byte)0).putShort((short)128)
         .putInt(b.getInt(8)).putInt(next-1).putInt(next).putInt(0).array();
-    carrier.send(new DatagramPacket(ack,ack.length));
+    if(acknowledge)carrier.send(new DatagramPacket(ack,ack.length));
     return Arrays.copyOfRange(p.getData(),24,p.getLength());
    }
    throw new AssertionError("secondary timeout: "+owner.step);
   }
  }
+ private boolean earlyLive,retryDisabled;
+ private void nextBeforePoll(LyraAccountAuth pc)throws Exception{
+  // Queue only a different child of the same service. No authority is
+  // granted by a bare hello, and the caller's buffer is short lived.
+  handle(logicalRequest(SynergyProtocol.SERVICE,48,pc.accountFeature(),FULL+7));
+  handle(logicalRequest(SERVICE,48,pc.accountFeature(),FULL));
+  byte[] oversized=logicalRequest(SERVICE,48,new byte[8192],FULL+5);
+  handle(oversized);
+  byte[] packet=logicalRequest(SERVICE,48,pc.accountFeature(),FULL+2);
+  handle(packet);handle(packet);Arrays.fill(packet,(byte)0);
+  handle(logicalRequest(SERVICE,48,pc.accountFeature(),FULL+3));
+  ok(replies.isEmpty()&&!asked&&direct.closures==0&&background.busy());
+ }
  private void migrate(LyraAccountAuth pc,boolean inline,boolean separate)throws Exception{
   authenticate(pc);
   new SecureRandom().nextBytes(mediaKey);
-  byte[] body=concat(number(1,12),number(2,1),number(3,separate?0:FULL),bytes(4,mediaKey),
+  byte[] body=concat(number(1,12),number(2,1),number(3,separate?0:childId),bytes(4,mediaKey),
      separate?concat(number(5,1),bytes(16,new byte[]{4,5})):new byte[0]);
   byte[] user=inline?concat(number(1,2),text(2,handheld()?"com.miui.mishare.connectivity":"pcmanager"),bytes(10,body)):new byte[0];
   byte[] req=concat(number(1,1),bytes(2,concat(number(1,1),text(2,incomingService()),bytes(3,user),
@@ -337,9 +467,14 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    byte[] query=concat(number(1,2),bytes(3,concat(bytes(1,number(1,32)),bytes(5,roles))));
    first=concat(req,bytes(8,query));
   }
-  handle(InboxCheck.reply(1,128,FULL,true,pc.encrypt(first)));
+  handle(InboxCheck.reply(1,128,childId,true,pc.encrypt(first)));
+  if(activeReceiver instanceof SynergyProtocol.Invitation){
+   ok(replies.isEmpty());
+   server.poll(activeReceiver);
+  }
   LogicalMessage decision=logicalMessage(nextReply(),pc);
   ok(decision.type==2&&fields(decision.raw).containsKey(8)&&replies.isEmpty()&&!server.usingSocket());
+  if(overlap==Overlap.JOIN_NO_OFFER)return;
   byte[] advertisement=DirectSmoke.offer("DIRECT-xyFixture","192.168.49.1",direct.carrier.getLocalPort(),32);
   if(tablet){
    Map<Integer,Object> q=DirectSmoke.sub(DirectSmoke.sub(fields(decision.raw),8),3);
@@ -351,9 +486,11 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    advertisement=concat(number(1,1),bytes(2,bytes(1,concat(number(1,32),bytes(5,wifi)))));
   }
   byte[] attach=concat(inline?req:number(1,3),bytes(8,advertisement));
-  handle(InboxCheck.reply(1,128,FULL,true,pc.encrypt(attach)));
+  handle(InboxCheck.reply(1,128,childId,true,pc.encrypt(attach)));
   if(inline)ok(logicalMessage(nextReply(),pc).type==2);
   ok(replies.isEmpty()&&!asked);
+  if(earlyLive)nextBeforePoll(pc);
+  if(overlap.initialJoin())return;
   byte[] sync=direct.readControl();
   ok(sync[0]==9&&sync[1]==4);
   direct.sendControl(wrap(concat(number(1,1),number(2,2))));
@@ -362,17 +499,32 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   Map<Integer,Object> intro=DirectSmoke.sub(DirectSmoke.sub(fields(hello.raw),8),4);
   ok(DirectSmoke.sub(intro,5).equals(Map.of(1,32L,2,44L,3,149L)));
   byte[] ack=concat(number(1,7),bytes(8,concat(number(1,4),bytes(5,new byte[0]))));
-  direct.sendControl(InboxCheck.reply(1,128,FULL,true,pc.encrypt(ack)));
+  direct.sendControl(InboxCheck.reply(1,128,childId,true,pc.encrypt(ack)));
   byte[] request=channelFrame(2,body);
   if(!inline||separate)direct.sendControl(sdkReply(pc,128,request));
   byte[] accepted=receivedPayload(direct.readControl(),pc);
   ok(accepted[2]==3&&replies.isEmpty()&&!asked);
   if(inline&&!separate){
-   byte[] bad=channelFrame(2,concat(number(1,12),number(2,1),number(3,FULL+1),bytes(4,mediaKey)));
+   byte[] bad=channelFrame(2,concat(number(1,12),number(2,1),number(3,childId+1),bytes(4,mediaKey)));
    direct.sendControl(sdkReply(pc,128,bad));
   }
   direct.sendControl(sdkReply(pc,128,request));
-  ok(Arrays.equals(accepted,receivedPayload(direct.readControl(),pc)));
+  // PC quick-connect sends its port inside the authenticated service
+  // request. Ignore secondary copies; keep the first socket usable.
+  boolean pcFile=activeReceiver==this&&!handheld();
+  if(inline&&!separate&&(activeReceiver instanceof PcProjection.Display||activeReceiver instanceof SynergyProtocol.Invitation||pcFile)){
+   direct.expectNoReply();
+   byte[] variant=request.clone();
+   variant[0]=0x11;
+   direct.sendControl(sdkReply(pc,128,variant));
+   direct.expectNoReply();
+   // A clear frame must not dispatch an action or evict the verified lane.
+   byte[] clear=channelFrame(7,new byte[0]);
+   direct.sendControl(ByteBuffer.allocate(6+clear.length).put((byte)41).put((byte)4)
+       .putShort((short)(6+clear.length)).put((byte)128).put((byte)0).put(clear).array());
+   direct.expectNoReply();
+   if(pcFile)ok(stages.contains(ExpressInbox.Stage.PORT_REPLIED)&&!asked&&direct.joins==1);
+  }else ok(Arrays.equals(accepted,receivedPayload(direct.readControl(),pc)));
   connectMedia(fields(Arrays.copyOfRange(accepted,16,accepted.length)));
  }
  private void sendPacket(int cmd,int sn,byte[] data)throws IOException{
@@ -463,6 +615,24 @@ final class LanInboxCheck implements ExpressInbox.Gate {
     ok(server.idleMillis(now,now-65_000)==65_000);
     ok(!server.idleExpired(now,now-65_000));
     ok(server.idleExpired(now+61_000,now-65_000));
+    if(overlap.afterClose()){
+     // Real PC disconnected before publication. The receipt callback still
+     // owns the background ticket. No second child may start yet.
+     ok(!background.busy()&&direct.closures==1);
+     handle(logicalRequest(SERVICE,48,new byte[]{42},FULL));
+     handle(logicalRequest(SERVICE,48,new byte[8192],FULL+7));
+     byte[] next=logicalRequest(SERVICE,48,new byte[]{42},FULL+2);
+     handle(next);handle(next);Arrays.fill(next,(byte)0);
+     if(!replies.isEmpty()){
+      resumeSave.countDown();finish();
+      throw new AssertionError("hello answered during detached save");
+     }
+     server.poll(this);
+     ok(replies.isEmpty()&&!server.usingSocket()&&!ended&&!saved);
+     if(overlap==Overlap.DETACHED_EXPIRED)server.poll(this,System.nanoTime()+5_000_000_000L);
+     if(overlap==Overlap.DETACHED_REVOKED){live=false;server.poll(this);live=true;}
+     if(overlap==Overlap.DETACHED)Thread.sleep(53);
+    }
     if(cancelSave()){
      savingJob.close();
      ok(server.idleExpired(now,now-65_000));
@@ -480,6 +650,11 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    server.poll(this);ok(!confirmed);
    send(business(1,Arrays.copyOfRange(offer,7,offer.length)));
    Frame accepted=receive(2);ok(confirmed&&!saved&&fields(accepted.fields.get(1)).get(1).equals(2L));
+   if(overlap!=Overlap.NONE){
+    // While the first batch is still being received, never stash a hello.
+    handle(logicalRequest(SERVICE,48,new byte[]{42},FULL+9));
+    ok(replies.isEmpty()&&server.usingSocket());
+   }
    send(choice(3,integer(0,2),node(1,1,new byte[]{0}),longInteger(2,DATA.length),string(3,""),string(4,"C:\\Test\\"+name),string(5,"f")));
    ok(intField(receive(4),1)==0);
    chunk(tcp.getOutputStream(),hello.fields.get(4),0,0,DATA);
@@ -496,9 +671,27 @@ final class LanInboxCheck implements ExpressInbox.Gate {
       return;
      }
     }
-    skipReceiptAck=scenario==Finish.LOST_AFTER_SEND;
+    skipReceiptAck=scenario==Finish.LOST_AFTER_SEND||overlap!=Overlap.NONE;
     Map<Integer,Object> ack=fields(receive(2).fields.get(1));
     ok(ack.get(1).equals(8L)&&fields((byte[])ack.get(2)).get(1).equals(42L));
+    if(overlap!=Overlap.NONE){
+     ok(saved&&!ended&&server.usingSocket()&&background.busy());
+     handle(logicalRequest(SynergyProtocol.SERVICE,48,new byte[]{42},FULL+1));
+     handle(logicalRequest(SERVICE,48,new byte[8192],FULL+7));
+     byte[] invalid=logicalRequest(SERVICE,48,new byte[]{42},FULL+8);
+     invalid[3]^=1;handle(invalid);
+     handle(logicalRequest(SERVICE,48,new byte[]{42},FULL));
+     byte[] queued=logicalRequest(SERVICE,48,new byte[]{42},FULL+2);
+     handle(queued);handle(queued);Arrays.fill(queued,(byte)0);
+     handle(logicalRequest(SERVICE,48,new byte[]{42},FULL+3));
+     ok(replies.isEmpty()&&!ended&&server.usingSocket()&&direct.closures==0);
+     if(overlap==Overlap.REVOKED){
+      live=false;server.poll(this);finish();live=true;
+      ok(saved&&unconfirmed&&replies.isEmpty());return;
+     }
+     skipReceiptAck=false;sendPacket(82,next-1,new byte[0]);
+     if(overlap==Overlap.EXPIRED)server.poll(this,System.nanoTime()+5_000_000_000L);
+    }
     if(skipReceiptAck){ok(saved&&!ended);server.close();}
    }
    finish();ok(saved==correct&&unconfirmed==skipReceiptAck);
@@ -509,7 +702,8 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   batch=mode;
   Frame hello=receive(1);
   byte[] one=concat(text(1,FILE),number(2,DATA.length),text(3,"first"),text(4,SHA));
-  byte[] two=concat(text(1,EMPTY),number(2,0),text(3,"empty"),text(4,EMPTY_SHA));
+  String original=sameName?FILE:EMPTY;
+  byte[] two=concat(text(1,original),number(2,0),text(3,"empty"),text(4,EMPTY_SHA));
   byte[] offer=concat(number(1,1),bytes(2,concat(number(1,55),text(3,"batch"),bytes(5,one),bytes(5,two))),number(3,1));
   int split=offer.length-two.length;
   send(choice(2,integer(0,1),node(5,1,Arrays.copyOf(offer,split)),node(1,2,new byte[]{1})));
@@ -519,13 +713,24 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   ok(asked&&!saved&&answer.get(1).equals(2L));
   Map<Integer,Object> reply=fields((byte[])answer.get(2));
   ok(reply.get(1).equals(55L));
+  if(mode==Batch.NO_VOLUME||mode==Batch.LOW_SPACE){
+   ok(confirmed&&reply.size()==2&&reply.get(3).equals(1L));
+   finish();
+   ok(!saved&&discarded==0&&!stages.contains(ExpressInbox.Stage.STORAGE_READY));
+   ok(stages.contains(mode==Batch.NO_VOLUME?ExpressInbox.Stage.STORAGE_UNAVAILABLE:ExpressInbox.Stage.SPACE_LOW));
+   ok(step.startsWith(mode==Batch.NO_VOLUME?"下载存储暂不可用":"下载空间不足"));
+   return;
+  }
   if(mode==Batch.DECLINE){
    ok(!confirmed&&reply.get(3).equals(1L));finish();ok(!saved);return;
   }
   ok(confirmed&&reply.get(3).equals(0L));
   try(Socket tcp=new Socket(loop,intField(hello,3))){
    // Zero-length second entry arrives first, on a non-sequential stream id.
-   send(choice(3,integer(0,2),integer(1,17),longInteger(2,0),string(4,EMPTY),string(5,"empty")));
+   boolean localAlias=sameName&&mode==Batch.WRONG_NAME;
+   send(choice(3,integer(0,2),integer(1,17),longInteger(2,0),
+       string(4,localAlias?localEmpty():original),string(5,"empty")));
+   if(localAlias){finish();ok(!saved);return;}
    ok(intField(receive(4),1)==17&&!saved);
    chunk(tcp.getOutputStream(),hello.fields.get(4),17,0,new byte[0]);
    ok(intField(receive(5),1)==17&&!saved);
@@ -542,7 +747,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    if(mode==Batch.BAD_SECOND){finish();ok(!saved);return;}
    ok(intField(receive(5),1)==9&&!saved);
    send(business(4,concat(number(1,7),bytes(2,concat(number(1,56),text(2,mode==Batch.BAD_JOB?"other":"batch"))))));
-   if(mode==Batch.BAD_JOB){finish();ok(!saved);return;}
+   if(mode==Batch.BAD_JOB||breakAt==BreakAt.UNCERTAIN_PUBLISH){finish();ok(!saved);return;}
    Map<Integer,Object> ack=fields(receive(2).fields.get(1));
    ok(saved&&ack.get(1).equals(8L)&&fields((byte[])ack.get(2)).get(1).equals(56L));
    finish();ok(saved);
@@ -572,6 +777,16 @@ final class LanInboxCheck implements ExpressInbox.Gate {
      chunk(tcp.getOutputStream(),hello.fields.get(4),id,pos,b);
      pos+=b.length;
      if(pos%(4L<<20)==0)server.poll(this);
+     if(breakAt!=null&&breakAt!=BreakAt.LOCK_READBACK&&i==0&&pos==(4L<<20)){
+      ok(partialWritten.await(3,TimeUnit.SECONDS)&&folder.list().length==3);
+      ok(!saved&&big.written==big.sizes[2]+pos&&big.verified==0);
+      if(breakAt==BreakAt.LOCK_WRITE)lockAndRestore();
+      else if(breakAt==BreakAt.TCP_EOF)tcp.shutdownOutput();
+      else send(business(serial,number(1,5)));
+      finish();
+      ok(!saved&&!unconfirmed&&!big.proved&&discarded==3&&folder.list().length==0);
+      return;
+     }
     }
     chunk(tcp.getOutputStream(),hello.fields.get(4),id,pos,new byte[0]);
     ok(intField(receive(5),1)==id&&!saved);
@@ -584,6 +799,12 @@ final class LanInboxCheck implements ExpressInbox.Gate {
     ok(server.idleMillis(now,now)==0);
    }
    send(business(serial,concat(number(1,7),bytes(2,concat(number(1,66),text(2,"large"))))));
+   if(breakAt==BreakAt.LOCK_READBACK){
+    finish();
+    ok(!active()&&big.verified>=(4L<<20)&&big.verified<big.total&&big.written==big.total);
+    ok(!saved&&!unconfirmed&&!big.proved&&discarded==4&&folder.list().length==0);
+    return;
+   }
    loseOneAck=true;
    Map<Integer,Object> ack=fields(receive(2).fields.get(1));
    ok(ack.get(1).equals(8L)&&fields((byte[])ack.get(2)).get(1).equals(66L));
@@ -593,6 +814,114 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    ok(server.idleMillis(now,now-65_000)==65_000);
    ok(server.idleExpired(now,now-65_000));
   }
+ }
+ // Exercise both shipping file codecs on one device. The SDK envelope
+ // and radio are fixtures. The payload is carried over real loopback TCP.
+ private void sendProductionBatch()throws Exception{
+  Frame hello=receive(1);
+  List<FileTransfer.Source> sources=new ArrayList<>();
+  for(int i=0;i<big.names.length;i++)sources.add(big.source(i));
+  String job="large";
+  PcReplies receipts=new PcReplies();
+  try(LyraExpress sender=new LyraExpress(message->{})){
+   sender.connect(loop,hello);
+   for(byte[] envelope:invitation(sources,"pc",job,"local.test",true,true))send(envelope);
+   receipts.sent(1);
+   ok(receipts.accept(receive(2))==2&&confirmed&&!saved);
+   int serial=2;
+   List<TransferProof> sentProofs=new ArrayList<>();
+   for(int i=0;i<sources.size();i++){
+    FileTransfer.Source file=sources.get(i);
+    int id=i+1;
+    send(stream(serial++,id,file));
+    Frame ready=receive(4);
+    ok(intField(ready,1)==id&&intField(ready,2)==1);
+    long[] progressed={0};
+    TransferProof result=sender.sendFile(id,file,n->{
+     ok(n>=progressed[0]&&n<=file.size);
+     progressed[0]=n;
+    });
+    Frame receipt=receive(5);
+    ok(intField(receipt,1)==id&&intField(receipt,2)==1&&!saved);
+    ok(progressed[0]==file.size&&result.name.equals(file.name)&&result.size==file.size&&
+       result.sha256.equals(big.hashes[i]));
+    sentProofs.add(result);
+   }
+   TransferProof.requireBatch(sentProofs,big.names.length,big.total);
+   send(business(serial,concat(number(1,7),bytes(2,concat(number(1,2),text(2,job))))));
+   receipts.sent(7);
+   loseOneAck=true;
+   ok(receipts.accept(receive(2))==8);
+   finish();
+   ok(saved&&big.proved&&!unconfirmed&&retries==1&&discarded==0);
+  }
+ }
+ private void malformedClaim()throws Exception{
+  receive(1);
+  byte[] first=concat(text(1,FILE),number(2,DATA.length),text(3,"first"),text(4,SHA));
+  byte[] second=concat(text(1,EMPTY),text(3,"second"),text(4,EMPTY_SHA),text(4,""));
+  byte[] rows=concat(number(1,55),bytes(5,first),bytes(5,second));
+  byte[] offer=concat(number(1,1),bytes(2,rows),number(3,1));
+  int split=offer.length-4;
+  send(choice(2,integer(0,1),node(5,1,Arrays.copyOf(offer,split)),node(1,2,new byte[]{1})));
+  server.poll(this);ok(!asked);
+  send(business(1,Arrays.copyOfRange(offer,split,offer.length)));
+  Map<Integer,Object> answer=fields(receive(2).fields.get(1));
+  Map<Integer,Object> result=fields((byte[])answer.get(2));
+  ok(answer.get(1).equals(2L)&&result.get(1).equals(55L)&&result.get(3).equals(1L));
+  finish();
+  ok(!asked&&!confirmed&&!saved&&!unconfirmed&&discarded==0&&folder.list().length==0);
+  ok(!stages.contains(ExpressInbox.Stage.STORAGE_READY)&&!stages.contains(ExpressInbox.Stage.DOWNLOAD_PUBLISHED));
+ }
+ static void largeInterop(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox)throws Exception{
+  InboxCheck.hashClaims();
+  LanInboxCheck invalid=new LanInboxCheck(parent,null,sandbox);
+  LyraAccountAuth sender=new LyraAccountAuth(InboxCheck.id(pc,pad));
+  try{
+   invalid.setup(sender,true,false);
+   invalid.malformedClaim();
+   ok(invalid.ended&&parent.ready()&&invalid.replies.isEmpty());
+  }finally{
+   sender.clear();invalid.server.close();invalid.link.close();invalid.udp.close();Files.delete(invalid.folder.toPath());
+  }
+  System.out.println("PASS: manifest rejected before approval and storage, split duplicate hash, refusal returned");
+  largeCase(parent,pc,pad,sandbox,null,true,false);
+  largeCase(parent,pc,pad,sandbox,null,false,true);
+  for(BreakAt failure:new BreakAt[]{null,BreakAt.TCP_EOF,BreakAt.SENDER_CANCEL,BreakAt.LOCK_WRITE,BreakAt.LOCK_READBACK}){
+   largeCase(parent,pc,pad,sandbox,failure,failure==BreakAt.TCP_EOF,failure==BreakAt.SENDER_CANCEL);
+  }
+ }
+ private static void largeCase(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox,
+                               BreakAt failure,boolean mobile,boolean tablet)throws Exception{
+   DirectLoop path=new DirectLoop();
+   try(DatagramSocket carrier=path.carrier){
+    LanInboxCheck t=new LanInboxCheck(parent,path,sandbox);
+    LyraAccountAuth remote=new LyraAccountAuth(InboxCheck.id(pc,pad));
+    try{
+     ok(t.loop.isLoopbackAddress()&&t.folder.getUsableSpace()>(256L<<20));
+     t.mobile=mobile;
+     t.tablet=tablet;
+     t.productionWriter=failure==null&&!t.handheld();
+     t.breakAt=failure;
+     t.big=new BigBatch();
+     t.migrate(remote,true,!tablet||failure!=null);
+     if(t.productionWriter)t.sendProductionBatch();else t.largeTransfer();
+     ok(t.replies.isEmpty()&&t.ended&&parent.ready()&&t.saved==(failure==null)&&t.screen.current()==null);
+     ok(t.stages.contains(ExpressInbox.Stage.DOWNLOAD_PUBLISHED)==(failure==null));
+     if(t.handheld())ok(t.stages.contains(ExpressInbox.Stage.MOBILE_DIRECT_REQUEST));
+     if(failure==null)ok(t.big.proved&&t.discarded==0&&t.big.written==t.big.total&&t.big.verified==t.big.total);
+     ok(path.joins==1&&path.closures==1&&!t.server.usingSocket()&&!t.background.busy());
+     ok(t.folder.list().length==0);
+    }finally{
+     remote.clear();t.server.close();t.link.close();t.udp.close();Files.delete(t.folder.toPath());
+    }
+   }
+   System.out.println("PASS: large interop "+(failure==null&&(mobile||tablet)?
+     (mobile?"phone separate":"tablet inline")+", 128 MiB + 88 + 137 + empty, reordered, four manifest SHA-256 readbacks and ACK retry":
+     failure==null?
+     "128 MiB + 88 + 137 + empty, four independent sender and receiver SHA-256, readback and ACK retry":
+     failure==BreakAt.LOCK_READBACK?"LOCK_READBACK at 4 MiB, four rows discarded, no success receipt":
+     failure+" at 4 MiB, all three rows discarded"));
  }
  private static void checkInline()throws Exception{
   byte[] key=new byte[32];new SecureRandom().nextBytes(key);
@@ -691,9 +1020,13 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    ok(Arrays.equals(answer,sdk.acceptRequest(packet,FULL,4567)));
   }
  }
- private void centerSdk(LyraAccountAuth c,boolean pc)throws Exception{
+ private enum ProfileCase { PC, TABLET, DUPLICATE, LATE, TIMEOUT, REVOKED }
+ private void centerSdk(LyraAccountAuth c,ProfileCase scenario)throws Exception{
+  boolean pc=scenario==ProfileCase.PC;
+  boolean stale=scenario==ProfileCase.LATE||scenario==ProfileCase.TIMEOUT||scenario==ProfileCase.REVOKED;
   CenterChannelCheck host=new CenterChannelCheck();
-  host.handset=!pc;host.phone=!pc;
+  host.handset=!pc;host.phone=!pc&&scenario!=ProfileCase.TABLET;
+  host.panel=scenario==ProfileCase.DUPLICATE;
   CenterChannel profile=new CenterChannel(host);
   activeReceiver=profile;
   server.centerOnly();
@@ -720,12 +1053,47 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    server.handle(responseAck(c,slot,FULL),profile);
    Map<Integer,Object> attrs=fields(compact);
    byte[] retry=channelFrame(2,concat(number(1,(Long)attrs.get(1)),bytes(4,(byte[])attrs.get(4))));
-   server.handle(sdkReply(c,slot,retry),profile);
-   ok(Arrays.equals(response,receivedPayload(nextReply(),c)));
-   retry[retry.length-1]^=1;
-   server.handle(sdkReply(c,slot,retry),profile);
-   ok(replies.isEmpty()&&server.usingSocket());
-   System.out.println("PASS: repeated profile port uses original LAN socket, conflicting key rejected");
+   if(stale){
+    byte[] wrong=channelFrame(2,concat(number(1,(Long)attrs.get(1)),number(3,FULL+1),bytes(4,(byte[])attrs.get(4))));
+    server.handle(sdkReply(c,slot,wrong),profile);
+    ok(replies.isEmpty()&&server.usingSocket()&&!profile.hasInbound()&&host.count==0);
+    long start=System.nanoTime();
+    server.poll(profile,start+2_100_000_000L);
+    if(!server.usingSocket())throw new AssertionError("late phone request cut off the original inline port");
+    ok(replies.isEmpty()&&!profile.hasInbound()&&host.count==0);
+    if(scenario==ProfileCase.REVOKED){
+     host.live=false;
+     server.poll(profile,start+2_200_000_000L);
+     ok(!server.usingSocket()&&!profile.hasInbound()&&host.count==0&&replies.isEmpty());
+     System.out.println("PASS: phone inline revocation releases pending socket immediately");
+     return;
+    }
+    server.handle(sdkReply(c,slot,wrong),profile);
+    ok(replies.isEmpty()&&server.usingSocket()&&!profile.hasInbound());
+    if(scenario==ProfileCase.TIMEOUT){
+     server.poll(profile,start+14_000_000_000L);
+     ok(server.usingSocket()&&replies.isEmpty());
+     server.poll(profile,start+15_100_000_000L);
+     ok(!server.usingSocket()&&!profile.hasInbound()&&host.count==0);
+     ok(logicalMessage(nextReply(),c).type==4&&replies.isEmpty());
+     server.poll(profile,System.nanoTime()+32000000000L);
+     ok(replies.isEmpty());
+     System.out.println("PASS: phone inline timeout at original deadline, one authenticated release");
+     return;
+    }
+   }
+   if(!stale){
+    server.handle(sdkReply(c,slot,retry),profile);
+    if(scenario==ProfileCase.TABLET||scenario==ProfileCase.DUPLICATE)
+     ok(Arrays.equals(response,receivedPayload(nextReply(),c)));
+    if(scenario==ProfileCase.DUPLICATE)server.handle(sdkReply(c,slot,retry),profile);
+    ok(replies.isEmpty()&&server.usingSocket());
+    retry[retry.length-1]^=1;
+    server.handle(sdkReply(c,slot,retry),profile);
+    ok(replies.isEmpty()&&server.usingSocket());
+    System.out.println("PASS: repeated profile port uses original LAN socket, conflicting key rejected");
+    if(scenario==ProfileCase.TABLET)return;
+   }
    udp.connect(loop,port);
    sendPacket(81,sent++,sender.associate());
    sender.confirm(recvPacket());
@@ -747,12 +1115,32 @@ final class LanInboxCheck implements ExpressInbox.Gate {
     sendPacket(81,sent++,sender.encode(new byte[]{3,0,2}));
     ok(CenterChannel.response(2,sender.decode(recvPacket()))==0&&!host.playing&&host.count==2);
     System.out.println("PASS: compact PC locate on verified UDP/KCP SDK, start and header-only stop");
+    for(int i=0;i<3;i++)server.poll(profile);
+    long idle=System.nanoTime();
+    server.poll(profile,idle+3000000000L);
+    ok(server.usingSocket()&&replies.isEmpty());
+    server.poll(profile,idle+6000000000L);
+    if(server.usingSocket())throw new AssertionError("PC STOP still occupies the profile socket 6s after ACK");
+    ok(logicalMessage(nextReply(),c).type==4);
+    // A later card refresh can reuse the peer's logical ID. It must do
+    // a fresh handshake and must not replay the previous START command.
+    byte[] refresh=logicalRequest(CenterChannel.SERVICE,16,c.accountFeature(),FULL);
+    ok(InboundShare.routeCenter(refresh,new InboundShare[]{server},profile));
+    ok(logicalMessage(nextReply()).type==5&&!host.playing&&host.count==2);
+    System.out.println("PASS: retired completed PC locate, reused child ID requires a new handshake");
     return;
    }
+   if(stale){
+    host.allowed=true;
+    sendPacket(81,sent++,sender.encode(CenterChannel.request(3,0)));
+    ok(CenterChannel.response(3,sender.decode(recvPacket()))==101&&host.count==0);
+    System.out.println("PASS: phone inline original socket survives duplicate mismatch, no replacement request needed");
+   }
    byte[] query=CenterChannel.request(CenterChannel.POWER,0);
-   ok(Arrays.equals(sender.decode(recvPacket()),query));
+   if(!stale)ok(Arrays.equals(sender.decode(recvPacket()),query));
    sendPacket(81,sent++,sender.encode(query));
    ok(Arrays.equals(sender.decode(recvPacket()),new byte[]{5,1,(byte)128,73,2,0,0,0,0,0,0}));
+   if(stale)System.out.println("PASS: phone inline background status and power answered before explicit reverse read");
    java.util.concurrent.CompletableFuture<byte[]> reply=profile.submit(CenterChannel.POWER);
    ok(Arrays.equals(sender.decode(recvPacket()),query));
    byte[] battery={5,1,(byte)128,69,0,0,0,0,0,0,0};
@@ -762,6 +1150,12 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    ok(reply.isDone()&&Arrays.equals(reply.join(),battery)&&host.seen==69);
    for(int i=0;i<3;i++)server.poll(profile);
    server.poll(profile,System.nanoTime()+2500000000L);
+   if(stale){
+    // Unlike a battery-only query, STATUS reserves the eight-second
+    // button-tap grace period on a phone-initiated child.
+    ok(profile.hasInbound()&&server.usingSocket()&&replies.isEmpty());
+    server.poll(profile,System.nanoTime()+8500000000L);
+   }
    ok(!profile.hasInbound()&&!server.usingSocket()&&host.count==0&&!asked&&!saved);
    ok(logicalMessage(nextReply(),c).type==4);
    host.live=false;
@@ -769,44 +1163,344 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    System.out.println("PASS: phone profile warmed, received reciprocal power, sent logical disconnect, released slot");
   }
  }
- private void checkDisplay(LyraAccountAuth pc)throws Exception{
+ private byte[] padReply()throws Exception{
+  byte[] sdk=recvPacket();
+  Frame f=parse(LyraAccountAuth.crypt(Cipher.DECRYPT_MODE,mediaKey,Arrays.copyOfRange(sdk,8,sdk.length)));
+  ok(f.branch==1&&f.fields.size()==1&&Integer.valueOf(5).equals(f.types.get(0)));
+  return f.fields.get(0);
+ }
+ private void checkKeyStop(LyraAccountAuth pc,GlobalHidSmoke.Pad keys,int scenario)throws Exception{
+  byte[] reg=LyraDesktopProtocol.frame(44,bytes(6,concat(number(1,1),bytes(6,new byte[]{1,2}))));
+  byte[] offer=LyraDesktopProtocol.frame(44,bytes(1,new byte[0]));
+  byte[] enter=LyraDesktopProtocol.frame(44,bytes(3,concat(number(1,2),new byte[]{21,0,0,0,63})));
+  send(reg);
+  ok(Arrays.equals(padReply(),LyraDesktopProtocol.frame(44,bytes(7,number(1,1)))));
+  send(offer);
+  ok(Arrays.equals(padReply(),new byte[]{44,2,0,0,0,18,0})&&keys.requested==1);
+  boolean inside=scenario==7;
+  if(inside){
+   send(enter);
+   long limit=System.nanoTime()+2_000_000_000L;
+   while(keys.entries==0&&System.nanoTime()<limit)server.poll(activeReceiver);
+   ok(keys.entries==1);
+  }
+  keys.live=false;
+  server.poll(null);
+  ok(direct.closures==0);
+  if(inside){
+   byte[] back=padReply();
+   ok(back[0]==44&&back[5]==26&&keys.releases==1);
+  }
+  loseOneAck=scenario==6;
+  skipReceiptAck=scenario==8;
+  direct.expectNoReply();
+  ok(Arrays.equals(padReply(),new byte[]{44,2,0,0,0,42,0}));
+  if(skipReceiptAck){
+   direct.expectNoReply();
+   server.poll(null,System.nanoTime()+900_000_000L);
+  }
+  LogicalMessage release=logicalMessage(direct.readControl(!skipReceiptAck),pc);
+  ok(release.type==4&&DirectSmoke.sub(fields(release.raw),5).get(1).equals(15001L));
+  if(skipReceiptAck)server.poll(null,System.nanoTime()+1_600_000_000L);
+  else server.poll(null);
+  server.poll(null);
+  ok(!server.usingSocket()&&direct.closures==1&&keys.entries==(inside?1:0)&&keys.requested==1&&keys.keys==0);
+  System.out.println("PASS: PC keyboard local stop, ShareExit before release: "+
+      (inside?"pointer return":skipReceiptAck?"bounded missing ACK":"retry with pointer on PC"));
+ }
+ private void checkDisplay(LyraAccountAuth pc,int scenario)throws Exception{
+  boolean background=scenario>=4,split=scenario==1||scenario==5||scenario==7,remoteStop=scenario!=0&&scenario!=4;
   PcDisplaySmoke screen=new PcDisplaySmoke();
   screen.join=direct;screen.local=loop;screen.peer=loop;
-  activeReceiver=screen;
-  migrate(pc,true,true);
-  send(PcDisplaySmoke.frame(1,bytes(1,number(2,1))));
+  class AutoPad extends GlobalHidSmoke.Pad {
+   SynergyProtocol.Request ticket;
+   public SynergyProtocol.Request request(){return ticket;}
+   public PcProjection.Display backgroundDisplay(){return scenario==7?null:screen;}
+   public boolean inputAllowed(){return scenario>=5;}
+   public boolean exitRequested(){return !live;}
+   public DirectUpgrade.Join direct(){return direct;}
+   public boolean active(){return live&&screen.active;}
+  }
+  AutoPad automatic=new AutoPad();
+  activeReceiver=background?new SynergyProtocol.Invitation(){
+   public boolean active(){return automatic.active();}
+   public void status(String text){}
+   public SynergyProtocol.Gate foreground(){return automatic.ticket==null?null:automatic;}
+   public void pending(SynergyProtocol.Request req){ok(automatic.ticket==null&&req.pending());automatic.ticket=req;}
+  }:screen;
+  migrate(pc,true,split);
+  if(background)ok(automatic.ticket!=null&&!automatic.ticket.pending()&&automatic.ticket.live()&&screen.plays==0);
+  if(scenario>=6){
+   checkKeyStop(pc,automatic,scenario);
+   ok(!automatic.ticket.live()&&screen.stops==0&&screen.plays==0);
+   return;
+  }
+  send(PcDisplaySmoke.frame(1,bytes(1,number(2,split?1:0))));
   byte[] sdk=recvPacket();
   Frame wrapper=parse(LyraAccountAuth.crypt(Cipher.DECRYPT_MODE,mediaKey,Arrays.copyOfRange(sdk,8,sdk.length)));
   ok(wrapper.branch==1&&Integer.valueOf(5).equals(wrapper.types.get(0)));
   byte[] reply=wrapper.fields.get(0);
-  ok(screen.extended&&screen.plays==0&&Arrays.equals(reply,PcDisplaySmoke.frame(2,
+  ok(screen.extended==split&&screen.plays==0&&Arrays.equals(reply,PcDisplaySmoke.frame(2,
       concat(number(1,1920),number(2,1200),number(3,84),number(4,1200)))));
   send(PcDisplaySmoke.frame(3,concat(number(1,1920),number(2,1080))));
   send(PcDisplaySmoke.frame(3,number(3,7236)));
   long until=System.nanoTime()+2000000000L;
-  while(screen.plays==0&&System.nanoTime()<until)server.poll(screen);
+  while(screen.plays==0&&System.nanoTime()<until)server.poll(activeReceiver);
   ok(screen.plays==1&&!asked&&!saved);
-  screen.active=false;
-  server.poll(screen);
-  ok(!server.usingSocket()&&screen.stops==1&&direct.closures==1);
-  System.out.println("PASS: PC display authenticated control, simulated direct migration, real KCP/SDK, extension reply + confirm, release");
+  // A later layout change proves the dispatcher processed both notices
+  // and retained the same live stream, not just a delayed close.
+  send(concat(PcDisplaySmoke.frame(4,number(1,6)),PcDisplaySmoke.frame(4,number(1,7)),
+      PcDisplaySmoke.frame(4,concat(number(1,4),number(3,1280),number(4,720)))));
+  until=System.nanoTime()+2_000_000_000L;
+  while(screen.changes==0&&screen.active&&System.nanoTime()<until)server.poll(activeReceiver);
+  ok(screen.active&&screen.changes==1&&screen.plays==1&&screen.stops==0&&direct.closures==0);
+  screen.videoOpen=scenario==2||!remoteStop;
+  if(remoteStop)send(PcProjection.exit());
+  else screen.active=false;
+  long stopAt=System.nanoTime()+2_000_000_000L;
+  while(screen.stops==0&&System.nanoTime()<stopAt)server.poll(activeReceiver);
+  ok(screen.stops==1&&direct.closures==0);
+  // The sink reports its own final state, including after a PC-side stop.
+  // Do not let the logical release arrive first, even on a lost SDK ACK.
+  if(remoteStop)send(concat(PcProjection.exit(),PcDisplaySmoke.frame(3,number(3,7236))));
+  direct.expectNoReply();
+  loseOneAck=split;
+  skipReceiptAck=!remoteStop||scenario==3;
+  byte[] last=recvPacket();
+  Frame state=parse(LyraAccountAuth.crypt(Cipher.DECRYPT_MODE,mediaKey,Arrays.copyOfRange(last,8,last.length)));
+  ok(state.branch==1&&state.fields.size()==1&&Integer.valueOf(5).equals(state.types.get(0)));
+  ok(Arrays.equals(state.fields.get(0),new byte[]{37,4,0,0,0,34,2,8,2}));
+  ok(retries==(split?1:0)&&screen.plays==1&&screen.stops==1);
+  if(scenario==2){
+   direct.expectNoReply(); // SDK acknowledged, RTSP still waiting for M8
+   screen.videoOpen=false;
+  }
+  if(!remoteStop)server.poll(activeReceiver,System.nanoTime()+1_060_000_000L);
+  if(scenario==3)server.close();
+  LogicalMessage end=logicalMessage(direct.readControl(remoteStop),pc);
+  ok(end.type==4&&DirectSmoke.sub(fields(end.raw),5).get(1).equals(15001L));
+  if(remoteStop)server.poll(activeReceiver);
+  else {
+   server.poll(activeReceiver,System.nanoTime()+1_100_000_000L);
+   ok(server.usingSocket()&&direct.closures==0);
+   server.poll(activeReceiver,System.nanoTime()+1_800_000_000L);
+  }
+  server.poll(activeReceiver);
+  ok(!server.usingSocket()&&screen.stops==1&&direct.closures==1&&replies.isEmpty());
+  ok(screen.confirmed==((remoteStop&&scenario!=3)?1:0));
+  if(background){
+   ok(!automatic.ticket.live()&&!automatic.live&&automatic.requested==0&&automatic.entries==0);
+   System.out.println("PASS: background PC projection, no HID, one release: "+(split?"extend":"mirror"));
+   return;
+  }
+  System.out.println("PASS: PC display real KCP/SDK, one sink EXIT then release: "+new String[]{
+      "local stop, both deadlines","extended, remote stop, lost ACK","mirror, remote stop","parent closed during exit"}[scenario]);
  }
- static void run(LyraAccountAuth parent,KeyPair pc,KeyPair pad)throws Exception{
-  DirectLoop wire=new DirectLoop();
-  LanInboxCheck display=new LanInboxCheck(parent,wire);
-  LyraAccountAuth computer=new LyraAccountAuth(InboxCheck.id(pc,pad));
-  try{display.checkDisplay(computer);}
-  finally{
-   computer.clear();display.server.close();display.link.close();display.udp.close();
-   wire.carrier.close();Files.delete(display.folder.toPath());
+ // Keep the receiving channel, logical dispatcher, radio lease pool, storage
+ // directory and parent identity alive. Only the sender's sockets, child
+ // credentials and per-batch test observations may change between requests.
+ static void sameNames(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox)throws Exception{
+  for(Batch mode:new Batch[]{Batch.GOOD,Batch.WRONG_NAME,Batch.WRONG_ID,Batch.BAD_SECOND}){
+   LanInboxCheck t=new LanInboxCheck(parent,null,sandbox);
+   LyraAccountAuth sender=new LyraAccountAuth(InboxCheck.id(pc,pad));
+   try{
+    t.sameName=true;
+    t.setup(sender,true,false);
+    t.multi(mode);
+    ok(t.ended&&t.saved==(mode==Batch.GOOD)&&t.confirmed&&parent.ready());
+    ok(t.discarded==(mode==Batch.BAD_SECOND?2:mode==Batch.WRONG_ID?1:0));
+   }finally{
+    sender.clear();t.server.close();t.link.close();t.udp.close();Files.delete(t.folder.toPath());
+   }
   }
-  for(boolean desktop:new boolean[]{true,false}){
-  LanInboxCheck center=new LanInboxCheck(parent);
-  LyraAccountAuth phone=new LyraAccountAuth(InboxCheck.id(pc,pad));
-  try{center.centerSdk(phone,desktop);}
-  finally{
-   phone.clear();center.server.close();center.link.close();center.udp.close();Files.delete(center.folder.toPath());
+  System.out.println("PASS: same-name reversed streams, empty file, independent SHA-256, local alias rejected, ID and digest rollback");
+ }
+ private static void screenCallbacks(){
+  for(int flags=0;flags<8;flags++){
+   boolean awake=(flags&1)!=0,credential=(flags&2)!=0,showing=(flags&4)!=0;
+   ok(ExpressInbox.ScreenWindow.unlocked(awake,credential,showing)==(flags==1));
   }
+  System.out.println("PASS: 8 interactive, device lock, and swipe keyguard combinations");
+  ExpressInbox.ScreenWindow<Object> w=new ExpressInbox.ScreenWindow<>();
+  ExpressInbox.ScreenWindow.Visit oldVisit=w.visit(),otherVisit=w.visit();
+  oldVisit.stop();
+  ok(!oldVisit.live()&&otherVisit.live());
+  w.revoke();
+  ok(!oldVisit.live()&&!otherVisit.live()&&w.visit().live());
+  Object old=new Object(),fresh=new Object();
+  ExpressInbox.ScreenWindow.Epoch before=w.epoch();
+  ok(w.accepts(before,null)&&w.revoke()==null);
+  ok(!w.accepts(before,null)&&!w.admit(before,old,"stale"));
+  ExpressInbox.ScreenWindow.Epoch first=w.epoch();
+  ok(w.admit(first,old,"a")&&w.accepts(first,"a")&&!w.accepts(first,null));
+  ok(w.revoke()==old&&!w.accepts(first,"a")&&w.marker()==null);
+  ExpressInbox.ScreenWindow.Epoch next=w.epoch();
+  ok(!w.admit(next,fresh,"b")&&!w.release(fresh)&&w.current()==old);
+  ok(w.release(old)&&!w.accepts(first,"a")&&w.admit(next,fresh,"b"));
+  ok(!w.release(old)&&w.release(fresh)&&w.accepts(next,"b"));
+  ok(w.admit(next,old,"c")&&!w.accepts(next,"b")&&w.release(old));
+  ok(w.revoke()==null&&!w.accepts(next,"c"));
+  System.out.println("PASS: screen window rejects stale admission, preflight, rollback overlap and late completion");
+ }
+ static void repeated(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox)throws Exception{
+  screenCallbacks();
+  repeated(parent,pc,pad,sandbox,Overlap.NONE);
+  for(Overlap o:Overlap.values())if(o.initialJoin())repeated(parent,pc,pad,sandbox,o);
+  repeated(parent,pc,pad,sandbox,Overlap.LOCKED);
+  repeated(parent,pc,pad,sandbox,Overlap.LOW_SPACE);
+  repeated(parent,pc,pad,sandbox,Overlap.NO_VOLUME);
+  repeated(parent,pc,pad,sandbox,Overlap.FOREGROUND_EXIT);
+  repeated(parent,pc,pad,sandbox,Overlap.FOREGROUND_LOCK);
+  repeated(parent,pc,pad,sandbox,Overlap.NEXT);
+  repeated(parent,pc,pad,sandbox,Overlap.DETACHED);
+ }
+ private static void repeated(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox,Overlap overlap)throws Exception{
+  DirectLoop first=new DirectLoop();
+  try(DatagramSocket original=first.carrier){
+   LanInboxCheck t=new LanInboxCheck(parent,first,sandbox);
+   try{
+    for(int round=0;round<2;round++){
+     t.overlap=round==0?overlap:Overlap.NONE;
+     t.mobile=overlap==Overlap.JOIN_PHONE;t.tablet=overlap==Overlap.JOIN_TABLET;
+     t.earlyLive=round==0&&overlap==Overlap.NONE;
+     if(overlap.foreground()||overlap==Overlap.JOIN_MANUAL)t.foreground=t.screen.visit();
+     t.scenario=!t.overlap.afterClose()?Finish.NORMAL:
+        t.overlap==Overlap.DETACHED_CANCEL?Finish.LOST_THEN_CANCEL:Finish.LOST_DURING_COMMIT;
+     if(round>0){
+      t.childId=FULL+2;t.preannounced=overlap.handedOff();
+      t.direct.carrier.close();t.udp.close();
+      t.direct=new DirectLoop();t.direct.owner=t;
+      t.udp=new DatagramSocket(0,t.loop);t.udp.setSoTimeout(8);
+      t.sent=t.next=0;t.received.clear();
+      t.asked=t.saved=t.confirmed=t.ended=false;
+     }
+     LyraAccountAuth child=new LyraAccountAuth(InboxCheck.id(pc,pad));
+     try{
+      t.migrate(child,true,round==1);
+      if(t.overlap.initialJoin()){
+       int started=overlap==Overlap.JOIN_NO_OFFER?0:1;
+       ok(t.direct.joins==started&&t.direct.closures==0);
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.DIRECT_WAIT_INVITE)==1);
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.DIRECT_JOINING)==started);
+       ok(!t.stages.contains(ExpressInbox.Stage.DIRECT_LINK_VERIFIED));
+       if(overlap.earlyRetry()||overlap==Overlap.JOIN_EXPIRED||overlap==Overlap.JOIN_LOCK||
+          overlap==Overlap.JOIN_CANCEL||overlap==Overlap.JOIN_SEND_ERROR||
+          overlap==Overlap.JOIN_MANUAL||overlap==Overlap.JOIN_OPT_OUT)t.nextBeforePoll(child);
+       if(overlap==Overlap.JOIN_OPT_OUT)t.retryDisabled=true;
+       boolean local=overlap!=Overlap.JOIN_CANCEL&&overlap!=Overlap.JOIN_LOCK;
+       if(overlap==Overlap.JOIN_LOCK){t.lockAndRestore();t.server.poll(t);t.epoch=t.screen.epoch();}
+       else if(overlap==Overlap.JOIN_CANCEL){
+        byte[] release=concat(number(1,4),bytes(5,number(1,15001)));
+        t.handle(InboxCheck.reply(1,128,t.childId,true,child.encrypt(release)));
+       }else t.server.poll(t,System.nanoTime()+(overlap.timeout()?46_000_000_000L:overlap==Overlap.JOIN_EXPIRED?3_000_000_000L:0));
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.DIRECT_ENDED_BEFORE_OFFER)==
+          (overlap==Overlap.JOIN_CANCEL?1:0));
+       boolean sent=local&&overlap!=Overlap.JOIN_SEND_ERROR;
+       if(sent){
+        LogicalMessage end=logicalMessage(t.nextReply(),child);
+        ok(end.type==4&&DirectSmoke.sub(fields(end.raw),5).get(1).equals(15001L));
+       }
+       t.server.poll(t);
+       ok(t.joinErrors==(local?1:0));
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.DIRECT_RETIRED)==1);
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.FILE_RETRY_HELLO)==(overlap.earlyRetry()?1:0));
+       String prefix=t.handheld()?"MOBILE_JOIN_":"PC_JOIN_";
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.valueOf(prefix+"RELEASE_SENT"))==(sent?1:0));
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.PC_JOIN_RELEASE_FAILED)==(overlap==Overlap.JOIN_SEND_ERROR?1:0));
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.valueOf(prefix+"TIMEOUT"))==(overlap.timeout()?1:0));
+       ok(Collections.frequency(t.stages,ExpressInbox.Stage.valueOf(prefix+"FAILED"))==(local&&!overlap.timeout()?1:0));
+       if(t.replies.size()!=(overlap.earlyRetry()?1:0))
+        throw new AssertionError("wrong early hello count after "+overlap+": "+t.replies.size());
+       ok(!t.server.usingSocket()&&!t.background.busy()&&parent.ready());
+       ok(!t.asked&&!t.saved&&!t.confirmed&&t.direct.closures==started&&t.folder.list().length==0);
+       continue;
+      }
+      if(t.overlap.storageFailure()){
+       t.multi(t.overlap==Overlap.LOW_SPACE?Batch.LOW_SPACE:Batch.NO_VOLUME);
+       ok(t.ended&&t.screen.current()==null&&t.replies.isEmpty()&&!t.background.busy()&&parent.ready());
+       ok(t.direct.closures==1&&t.folder.list().length==0);
+       t.batch=null;
+       continue;
+      }
+      if(t.overlap.interruptedBeforeOffer()){
+       t.receive(1);
+       ok(!t.asked&&!t.confirmed&&t.server.usingSocket());
+       if(t.overlap==Overlap.FOREGROUND_EXIT){
+        t.live=false;
+        t.foreground.stop();
+        t.live=true;
+        ok(t.screen.valid(t.epoch));
+       }else t.lockAndRestore();
+       if(t.foreground!=null)ok(!t.foreground.live()&&t.screen.visit().live());
+       t.server.poll(t);
+       if(t.server.usingSocket())throw new AssertionError("old pre-offer child survived "+t.overlap);
+       t.finish();
+       ok(!t.asked&&!t.saved&&!t.confirmed&&parent.ready()&&!t.background.busy());
+       ok(t.direct.closures==1&&t.replies.isEmpty()&&t.folder.list().length==0);
+       t.epoch=t.screen.epoch();
+       continue;
+      }
+      t.transfer(true);
+      int waitIndex=t.stages.lastIndexOf(ExpressInbox.Stage.DIRECT_WAIT_INVITE);
+      int joining=t.stages.lastIndexOf(ExpressInbox.Stage.DIRECT_JOINING);
+      int readyIndex=t.stages.lastIndexOf(ExpressInbox.Stage.DIRECT_LINK_VERIFIED);
+      ok(waitIndex>=0&&waitIndex<joining&&joining<readyIndex&&readyIndex<t.stages.lastIndexOf(ExpressInbox.Stage.WAITING_FOR_OFFER));
+      if(t.overlap.afterClose()){
+       long end=System.nanoTime()+1_000_000_000L;
+       do{t.server.poll(t);if(!t.overlap.handedOff()||!t.replies.isEmpty())break;Thread.sleep(2);}
+       while(System.nanoTime()<end);
+      }
+      boolean cancelled=t.overlap==Overlap.DETACHED_CANCEL;
+      ok(t.saved!=cancelled&&t.ended&&t.confirmed&&t.asked&&t.discarded==(cancelled?1:0));
+      t.discarded=0;
+      ok(t.unconfirmed==(t.overlap==Overlap.REVOKED||t.overlap.afterClose()&&!cancelled));
+      if(t.replies.size()!=(t.overlap.handedOff()?1:0))
+       throw new AssertionError("wrong next hello count after "+t.overlap+": "+t.replies.size());
+      ok(parent.ready()&&!t.server.usingSocket()&&!t.background.busy());
+      ok(t.direct.joins==1&&t.direct.closures==1&&t.folder.list().length==0);
+      for(ExpressInbox.Stage stage:new ExpressInbox.Stage[]{ExpressInbox.Stage.VERIFIED,
+          ExpressInbox.Stage.ACCEPTED,ExpressInbox.Stage.DOWNLOAD_PUBLISHED})
+       ok(Collections.frequency(t.stages,stage)==round+1-
+          (stage==ExpressInbox.Stage.DOWNLOAD_PUBLISHED&&(overlap==Overlap.DETACHED_CANCEL||overlap.initialJoin()||overlap.interruptedBeforeOffer()||overlap.storageFailure())?1:0));
+     }finally{child.clear();}
+    }
+   }finally{
+    t.server.close();t.link.close();t.udp.close();t.direct.carrier.close();
+    Files.delete(t.folder.toPath());
+   }
+  }
+  if(overlap.initialJoin())
+   System.out.println("PASS: "+overlap+", scoped teardown then 88-byte SHA-256 retry on same parent");
+  else if(overlap==Overlap.LOCKED)
+   System.out.println("PASS: screen window closed before offer, new verified 88-byte transfer on same parent");
+  else if(overlap.foreground())
+   System.out.println("PASS: screen window "+overlap+" before offer, old child gone, fresh 88-byte readback");
+  else if(overlap.storageFailure())
+   System.out.println("PASS: refusal "+overlap+", release transfer ticket and direct, 88-byte SHA-256 retry on same parent");
+  else if(overlap==Overlap.DETACHED_CANCEL)
+   System.out.println("PASS: cancelled detached write, no handoff, fresh 88-byte transfer");
+  else System.out.println("PASS: one parent + dispatcher, two 88-byte loopback transfers, two SHA-256 readbacks, receipt handoff "+overlap);
+ }
+ static void displayInterop(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox)throws Exception{
+  for(int scenario=0;scenario<9;scenario++){
+   DirectLoop wire=new DirectLoop();
+   LanInboxCheck display=new LanInboxCheck(parent,wire,sandbox);
+   LyraAccountAuth computer=new LyraAccountAuth(InboxCheck.id(pc,pad));
+   try{display.checkDisplay(computer,scenario);}
+   finally{
+    computer.clear();display.server.close();display.link.close();display.udp.close();
+    wire.carrier.close();Files.delete(display.folder.toPath());
+   }
+  }
+ }
+ private static void profileCases(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox,ProfileCase... cases)throws Exception{
+  for(ProfileCase scenario:cases){
+   LanInboxCheck center=new LanInboxCheck(parent,null,sandbox);
+   LyraAccountAuth peer=new LyraAccountAuth(InboxCheck.id(pc,pad));
+   try{center.centerSdk(peer,scenario);}
+   finally{
+    peer.clear();center.server.close();center.link.close();center.udp.close();Files.delete(center.folder.toPath());
+   }
   }
   LanInboxCheck mac=new LanInboxCheck(parent);
   LyraAccountAuth macAuth=new LyraAccountAuth(InboxCheck.id(pc,pad));
@@ -841,6 +1535,20 @@ final class LanInboxCheck implements ExpressInbox.Gate {
    macAuth.clear();mac.server.close();mac.link.close();mac.udp.close();Files.delete(mac.folder.toPath());
   }
   ok(parent.ready());
+ }
+ static void phoneProfiles(LyraAccountAuth parent,KeyPair pc,KeyPair pad,Path sandbox)throws Exception{
+  profileCases(parent,pc,pad,sandbox,ProfileCase.LATE,ProfileCase.DUPLICATE,ProfileCase.TIMEOUT,ProfileCase.REVOKED);
+  System.out.println("PASS: phone inline exact ACK retry once, reciprocal battery and socket cleanup");
+ }
+ static void run(LyraAccountAuth parent,KeyPair pc,KeyPair pad)throws Exception{
+  screenCallbacks();
+  largeInterop(parent,pc,pad,null);
+  for(Overlap o:Overlap.values())repeated(parent,pc,pad,null,o);
+  sameNames(parent,pc,pad,null);
+  displayInterop(parent,pc,pad,null);
+  System.out.println("PASS: PC QuickConnect single answer, repeated port ignored, clear input discarded, split identity still confirmed");
+  phoneProfiles(parent,pc,pad,null);
+  profileCases(parent,pc,pad,null,ProfileCase.PC,ProfileCase.TABLET);
   System.out.println("PASS: authenticated profile QuickConnect with extension on UDP/KCP, reciprocal battery, socket revoked");
   try(SdkFileLane sdk=new SdkFileLane()){
    for(int i=0;i<3;i++){
@@ -859,27 +1567,30 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   DirectUpgrade.Join second=slot.reserve(()->true,()->{throw new AssertionError("no offer");});
   first.close();ok(slot.busy());second.close();ok(!slot.busy());
   CommitWindowCheck.run();
-  for(int variant=0;variant<10;variant++){
+  for(int variant=0;variant<13;variant++){
    DirectLoop path=new DirectLoop();
    try(DatagramSocket carrier=path.carrier){
     LanInboxCheck test=new LanInboxCheck(parent,path);
-    test.mobile=variant==1;
-    test.tablet=variant>=8;
+    test.mobile=variant==1||variant==10;
+    test.tablet=variant>=8&&!test.mobile;
+    if(variant>=10)test.breakAt=BreakAt.values()[variant-10];
     if(test.tablet)ok(InboundShare.supports(test,SERVICE)&&
        !InboundShare.supports(test,"pcmanager:miLyraShareTransfer")&&
        !InboundShare.supports(test,"com.xiaomi.hyperConnect:miLyraShareTransfer")&&
        !InboundShare.supports(test,SynergyProtocol.SERVICE));
     else if(!test.mobile)ok(InboundShare.supports(test,"com.xiaomi.hyperConnect:miLyraShareTransfer"));
-    test.scenario=variant<2||variant==6||test.tablet?Finish.NORMAL:
+    test.scenario=variant<2||variant==6||test.tablet||test.breakAt!=null?Finish.NORMAL:
         variant==7?Finish.LOST_THEN_CANCEL:Finish.values()[variant-1];
     LyraAccountAuth c=new LyraAccountAuth(InboxCheck.id(pc,pad));
     try{
-     if(variant==6)test.big=new BigBatch();
+     if(variant==6||variant==10||variant==11)test.big=new BigBatch();
      test.migrate(c,variant!=0,variant>=2&&variant!=8);
-     if(variant==6)test.largeTransfer();else test.transfer(true);
+     if(test.big!=null)test.largeTransfer();
+     else if(test.breakAt==BreakAt.UNCERTAIN_PUBLISH){test.multi(Batch.GOOD);ok(test.discarded==2);}
+     else test.transfer(true);
      if(test.handheld())ok(test.stages.contains(ExpressInbox.Stage.MOBILE_DIRECT_REQUEST)&&
-         test.stages.contains(ExpressInbox.Stage.DOWNLOAD_PUBLISHED));
-     ok(test.replies.isEmpty()&&test.saved!=test.cancelSave()&&test.ended&&parent.ready());
+         test.stages.contains(ExpressInbox.Stage.DOWNLOAD_PUBLISHED)==(test.breakAt==null));
+     ok(test.replies.isEmpty()&&test.saved==(!test.cancelSave()&&test.breakAt==null)&&test.ended&&parent.ready());
      long now=System.nanoTime()/1_000_000L;
      ok(test.server.idleExpired(now,now-65_000));
      ok(path.joins==1&&path.closures==1&&!test.server.usingSocket()&&!test.background.busy());
@@ -888,6 +1599,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
     }
    }
   }
+  System.out.println("PASS: synthetic phone TCP EOF and tablet sender cancel after 4 MiB, rollback three rows, release direct, parent alive; uncertain batch publication no success");
   System.out.println("PASS: simulated group + real secondary UDP/KCP, dual channels, inline/retry and separate port, TCP 88 bytes SHA-256, ACK and release");
   System.out.println("PASS: no early receipt, paused commit, actual transport teardown during commit, lost receipt ACK, user cancel, one terminal callback");
   System.out.println("PASS: silent parent, detached commit, guarded readback, stalled verification expiry, cancellation after radio teardown");
@@ -950,7 +1662,7 @@ final class LanInboxCheck implements ExpressInbox.Gate {
   System.out.println("PASS: encrypted inline SDK port, no separate ACK, idempotent response, conflicting fields rejected");
   System.out.println("PASS: phone-only service binding, LAN and simulated direct group through verified publication");
   System.out.println("PASS: medium=32 preference on existing LAN, no upgrade, duplicate logical request, key replacement rejected, stage-specific timeout, SHA-256 commit");
-  System.out.println("PASS: MiExpress immutable batch, early/late TCP, reversed streams, empty file, hash failure, reject, cancel, rename, reused ID, wrong job, cleanup");
+  System.out.println("PASS: MiExpress immutable batch, early/late TCP, reversed streams, empty file, hash failure, reject, storage refusal, cancel, rename, reused ID, wrong job, cleanup");
   System.out.println("PASS: authenticated incoming SDK/KCP + TCP loopback, abandoned request recovery, bad association, split offer, 88-byte SHA-256 commit, hash mismatch, foreground withdrawal");
  }
 }

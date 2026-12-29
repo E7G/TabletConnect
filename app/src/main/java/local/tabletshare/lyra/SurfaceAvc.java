@@ -15,6 +15,46 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Per-window AVC decoder. Only the renderer's callback can unlock input. */
 public final class SurfaceAvc implements AutoCloseable {
     private int width,height;
+    private int decodedWidth,decodedHeight;
+    void reportRenderedSize(WfdControl control,long now)throws IOException{
+        int w=0,h=0;
+        synchronized(this){
+            if(rendered.get()&&!closed&&!waiting&&surface.isValid()){
+                w=decodedWidth;h=decodedHeight;
+            }
+        }
+        control.renderedSize(w,h,now);
+    }
+    private boolean pcMode;
+    private boolean reliable;
+    private boolean catchingUp;
+    private long lastShown;
+    private int shed;
+    synchronized void catchUp(boolean value){catchingUp=value;}
+    private int deferred,peakWaitUs,coalesced;
+    private int decodeSamples,slowDecodes,maxDecodeMs;
+    synchronized void reliablePc(){
+        if(!pcMode)throw new IllegalStateException();
+        reliable=true;
+    }
+    private int rotation;
+    synchronized void rotation(int value){
+        if(value<0||value>270||value%90!=0)throw new IllegalArgumentException();
+        rotation=value;
+    }
+    private int queuedFrames, lostInput, skipped, outputFrames;
+    synchronized void pcMode(){pcMode=true;}
+    // Counts only. No codec buffers, timestamps or device identifiers.
+    synchronized String pcTotals(){
+        String result="_Q"+queuedFrames+"_B"+lostInput+"_S"+skipped+"_O"+outputFrames;
+        if(reliable)result+="_J"+deferred+"_Y"+peakWaitUs+"_K"+coalesced+"_C"+shed;
+        if(reliable)result+="_H"+decodeSamples+"_E"+slowDecodes+"_Z"+maxDecodeMs;
+        decodeSamples=slowDecodes=maxDecodeMs=0;
+        shed=0;
+        deferred=peakWaitUs=coalesced=0;
+        queuedFrames=lostInput=skipped=outputFrames=0;
+        return result;
+    }
     private Runnable firstFrame;
     private final AtomicBoolean rendered = new AtomicBoolean();
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -39,12 +79,49 @@ public final class SurfaceAvc implements AutoCloseable {
         this.firstFrame = firstFrame;
     }
 
+    private boolean supportsBurst() {
+        try {
+            return codec.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                .getVideoCapabilities().areSizeAndRateSupported(width,height,60);
+        } catch (RuntimeException unavailable) { return false; }
+    }
+    private boolean rateRejected;
     private void start() throws IOException {
+        codec=MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        // Reserve throughput for a catch-up burst, not a different source
+        // frame rate. Require an advertised 60 fps operating point.
+        boolean boost=reliable&&!rateRejected&&supportsBurst()
+            &&"OMX.qcom.video.decoder.avc".equals(codec.getName())
+            &&Math.max(width,height)<=1920&&Math.min(width,height)<=1200;
+        try{
+            configureAndStart(boost);
+        }catch(IllegalArgumentException|IllegalStateException rejected){
+            if(!boost)throw rejected;
+            rateRejected=true;
+            android.util.Log.i("TabletWfd","PC_RATE_FALLBACK");
+            MediaCodec previous=codec;
+            codec=null;
+            previous.release();
+            codec=MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+            configureAndStart(false);
+        }
+    }
+    private void configureAndStart(boolean boost) {
         MediaFormat format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC,width,height);
         format.setByteBuffer("csd-0",ByteBuffer.wrap(sps));
         format.setByteBuffer("csd-1",ByteBuffer.wrap(pps));
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE,4*1024*1024);
-        codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+        if(pcMode&&rotation!=0)format.setInteger(MediaFormat.KEY_ROTATION,rotation);
+        if(boost)format.setInteger(MediaFormat.KEY_OPERATING_RATE,60);
+        if(reliable){
+            boolean supported=false;
+            try{
+                supported=codec.getCodecInfo().getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    .isFeatureSupported(android.media.MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency);
+            }catch(IllegalArgumentException ignored){}
+            if(supported)format.setInteger(MediaFormat.KEY_LOW_LATENCY,1);
+            android.util.Log.i("TabletWfd",supported?"LOW_LATENCY_CODEC":"NORMAL_CODEC");
+        }
         codec.configure(format,surface,null,0);
         if (callbacks==null) {
             callbacks = new HandlerThread("TabletConnect-frame");
@@ -52,12 +129,15 @@ public final class SurfaceAvc implements AutoCloseable {
         }
         final Runnable notify=firstFrame;
         codec.setOnFrameRenderedListener((source,pts,nanos) -> {
+            boolean first;
             synchronized(SurfaceAvc.this) {
-                if (closed || codec!=source || !surface.isValid() || !rendered.compareAndSet(false,true)) return;
+                if (closed || codec!=source || !surface.isValid()) return;
+                first=rendered.compareAndSet(false,true);
             }
-            notify.run();
+            if(first)notify.run();
         },new Handler(callbacks.getLooper()));
         codec.start();
+        if(boost)android.util.Log.i("TabletWfd","PC_RATE_60");
     }
 
     private static int prefix(byte[] data,int from) {
@@ -71,6 +151,8 @@ public final class SurfaceAvc implements AutoCloseable {
 
     synchronized boolean waitingForKeyframe() { return !closed && waiting && surface.isValid(); }
 
+    // A later P picture may still reference a lost picture. Never display it
+    // as recovery: this caused persistent trails on the tablet's AVC decoder.
     synchronized void loss() { waiting=true; }
 
     synchronized void decode(byte[] data) throws IOException {
@@ -92,29 +174,87 @@ public final class SurfaceAvc implements AutoCloseable {
             }
             p=next;
         }
-        if (!vcl || (waiting && !idr) || sps==null || pps==null) return;
+        if(!vcl)return;
+        if((waiting&&!idr)||sps==null||pps==null){if(pcMode)skipped++;return;}
         if (codec==null) start();
         drain(0);
-        int i=codec.dequeueInputBuffer(12000);
-        if (i<0) { waiting=true; return; }
+        int i=codec.dequeueInputBuffer(pcMode?0:12000);
+        if(pcMode&&i<0){
+            long begin=System.nanoTime();
+            long deadline=begin+(reliable?64_000_000L:12_000_000L);
+            // We own both ends: release completed output while waiting for
+            // input, instead of blocking the only thread that can release it.
+            do{
+                drain(0);
+                i=codec.dequeueInputBuffer(1200);
+            }while(i<0&&System.nanoTime()<deadline);
+            if(reliable){
+                long elapsed=System.nanoTime()-begin;
+                if(elapsed>12_000_000L)deferred++;
+                peakWaitUs=Math.max(peakWaitUs,(int)(elapsed/1000));
+            }
+        }
+        if (i<0) { if(pcMode)lostInput++; loss(); return; }
         ByteBuffer input=codec.getInputBuffer(i);
         if (input==null || input.capacity()<data.length) throw new IOException("解码器帧缓冲不足");
         input.clear();
         input.put(data);
         codec.queueInputBuffer(i,0,data.length,System.nanoTime()/1000,0);
+        if(pcMode)queuedFrames++;
         waiting=false;
         drain(rendered.get()?0:10000);
     }
 
     synchronized void drain(long waitUs) {
         if (closed || codec==null) return;
+        int newest=-1;
         for (int n=0;n<24;n++) {
             int i=codec.dequeueOutputBuffer(info,waitUs);
-            if (i==MediaCodec.INFO_TRY_AGAIN_LATER) return;
+            if(pcMode&&i==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){
+                MediaFormat f=codec.getOutputFormat();
+                if(f.containsKey(MediaFormat.KEY_WIDTH)&&f.containsKey(MediaFormat.KEY_HEIGHT)){
+                    decodedWidth=f.getInteger(MediaFormat.KEY_WIDTH);
+                    decodedHeight=f.getInteger(MediaFormat.KEY_HEIGHT);
+                    android.util.Log.i("TabletWfd","PC_DECODE_"+decodedWidth+"x"+decodedHeight);
+                }
+            }
+            if (i==MediaCodec.INFO_TRY_AGAIN_LATER) break;
             if (i>=0) {
-                codec.releaseOutputBuffer(i,info.size>0 && surface.isValid());
+                boolean display=info.size>0 && surface.isValid();
+                if(reliable&&display){
+                    // Use our own queueInputBuffer PTS. Some sinks mirror it
+                    // as render time, which would incorrectly report 0 ms.
+                    long elapsedUs=System.nanoTime()/1000-info.presentationTimeUs;
+                    if(info.presentationTimeUs>0&&elapsedUs>=0&&elapsedUs<=20_000_000L){
+                        decodeSamples++;
+                        if(elapsedUs>=50_000L)slowDecodes++;
+                        maxDecodeMs=Math.max(maxDecodeMs,(int)(elapsedUs/1000));
+                    }
+                }
+                // Only coalesce already decoded output. Never skip input
+                // references or the initial surface barrier.
+                if(reliable&&rendered.get()&&display){
+                    if(newest>=0){codec.releaseOutputBuffer(newest,false);coalesced++;}
+                    newest=i;
+                }else{
+                    codec.releaseOutputBuffer(i,display);
+                    if(display&&pcMode)outputFrames++;
+                }
                 waitUs=0;
             }
+        }
+        if(newest>=0){
+            boolean display=surface.isValid();
+            long now=System.nanoTime();
+            // When a newer picture is already queued, avoid filling the
+            // compositor with multiple stale pictures during a single vsync.
+            // Do not drop compressed references or the first/final picture.
+            if(display&&catchingUp&&lastShown!=0&&now-lastShown<16_000_000L){
+                display=false;
+                shed++;
+            }
+            codec.releaseOutputBuffer(newest,display);
+            if(display){outputFrames++;lastShown=now;}
         }
     }
 
@@ -151,6 +291,8 @@ public final class SurfaceAvc implements AutoCloseable {
                 previous.release();
             }
             surface=next;
+            decodedWidth=decodedHeight=0;
+            lastShown=0;catchingUp=false;
             if(onRendered!=null){
                 firstFrame=onRendered;
                 rendered.set(false);

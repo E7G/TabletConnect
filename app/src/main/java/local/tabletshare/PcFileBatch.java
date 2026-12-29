@@ -6,13 +6,18 @@ import java.nio.charset.StandardCharsets;
 import java.text.Normalizer;
 import java.util.*;
 
-/** Prepare the PC-facing display names before the user approves the batch.
+/** Prepare the display names before the user approves a MiExpress batch.
  * Never open or rename the original documents. */
 public final class PcFileBatch {
     private PcFileBatch() {}
 
     private static String key(String name) {
         return Normalizer.normalize(name,Normalizer.Form.NFC).toUpperCase(Locale.ROOT);
+    }
+
+    /** Match exactly the collision rule used when allocating local suffixes. */
+    public static boolean sameName(String first,String second) {
+        return key(first).equals(key(second));
     }
 
     private static String suffix(String original,int index) throws IOException {
@@ -30,7 +35,7 @@ public final class PcFileBatch {
 
     public static List<FileTransfer.Source> prepare(List<FileTransfer.Source> sources) throws IOException {
         if(sources.isEmpty() || sources.size()>256)throw new IOException("请选择 1 至 256 个文件");
-        Set<String> reserved=new HashSet<>(),used=new HashSet<>();
+        List<String> names=new ArrayList<>(sources.size());
         long remaining=16L*1024*1024*1024;
         for(FileTransfer.Source source:sources){
             if(source==null || !FileTransfer.safeName(source.name) ||
@@ -38,18 +43,34 @@ public final class PcFileBatch {
                 throw new IOException("含电脑无法使用的文件名，请重命名后重试");
             if(source.size<0 || source.size>remaining)throw new IOException("无法读取大小或总量超过 16 GB");
             remaining-=source.size;
-            reserved.add(key(source.name));
+            names.add(source.name);
         }
+        List<String> unique=uniqueNames(names);
         List<FileTransfer.Source> result=new ArrayList<>(sources.size());
-        Map<String,Integer> next=new HashMap<>();
         for(FileTransfer.Source source:sources){
-            String name=source.name,base=key(name);
-            if(used.add(base)){result.add(source);continue;}
+            String name=unique.get(result.size());
+            result.add(name.equals(source.name)?source:
+                new FileTransfer.Source(name,source.mimeType,source.size,source::openStream));
+        }
+        return Collections.unmodifiableList(result);
+    }
+
+    /** The caller validates original names for its own platform. Reserve
+     * every original before allocating suffixes, even for later streams. */
+    public static List<String> uniqueNames(List<String> validated) throws IOException {
+        if(validated.isEmpty()||validated.size()>256)throw new IOException("文件数超出范围");
+        Set<String> reserved=new HashSet<>(),used=new HashSet<>();
+        for(String name:validated)reserved.add(key(name));
+        List<String> result=new ArrayList<>(validated.size());
+        Map<String,Integer> next=new HashMap<>();
+        for(String original:validated){
+            String name=original,base=key(name);
+            if(used.add(base)){result.add(original);continue;}
             int index=next.getOrDefault(base,1);
-            do {name=suffix(source.name,index++);}
+            do {name=suffix(original,index++);}
             while(reserved.contains(key(name)) || !used.add(key(name)));
             next.put(base,index);
-            result.add(new FileTransfer.Source(name,source.mimeType,source.size,source::openStream));
+            result.add(name);
         }
         return Collections.unmodifiableList(result);
     }

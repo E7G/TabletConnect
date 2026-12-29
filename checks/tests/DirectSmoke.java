@@ -4,6 +4,9 @@ import java.io.IOException;
 import java.io.File;
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.SocketTimeoutException;
 import java.security.KeyPair;
 import java.util.*;
 import static local.tabletshare.lyra.LyraProtocol.*;
@@ -15,7 +18,74 @@ final class DirectSmoke {
   byte[] wifi=concat(text(1,ssid),text(2,"test-fixture"),bytes(8,concat(text(1,ip),number(2,port))));
   return concat(number(1,1),bytes(2,concat(bytes(1,concat(number(1,medium),bytes(5,wifi))),text(3,"fixture"))));
  }
+ private static void firstComputer(LyraAccountAuth account,int type)throws Exception{
+  String full="A1".repeat(32),id=full.substring(0,8),other=id+"B2".repeat(28);
+  String binding=type+":"+full;
+  Inet4Address loop=(Inet4Address)InetAddress.getByAddress(new byte[]{127,0,0,1});
+  check(loop!=null&&loop.isLoopbackAddress());
+  class Listener implements LyraChannel.Listener {
+   String pin,verified,saved,pause;
+   boolean current,synced,enabled=true;
+   public void state(String s){}
+   public void received(byte[] message){throw new AssertionError();}
+   public void opened(){throw new AssertionError();}
+   int caps(boolean child){
+    return ReconnectPolicy.computerRadio(enabled,id,type,pin,verified,synced,current,
+      saved,pause,child)?DirectUpgrade.clientCapabilities(true):0;
+   }
+   public int wifiCapabilities(){return caps(false);}
+   public int directCapabilities(){return caps(true);}
+  }
+  Listener state=new Listener();
+  try(DatagramSocket sink=new DatagramSocket(0,loop);
+      LyraChannel channel=new LyraChannel("00150323",new byte[0],state,account,"fixture","tablet")){
+   DirectUpgrade.Offer group=new DirectUpgrade.Offer("DIRECT-xyFixture","fixture-only",
+      loop,sink.getLocalPort(),new byte[0]);
+   class Attempt {
+    void checkDirect(boolean allowed)throws Exception{
+     try(LyraChannel.Secondary path=channel.new Secondary(loop,group,b->{throw new AssertionError();})){
+      check(allowed&&path.localAddress().equals(loop));
+      sink.setSoTimeout(2000);
+      DatagramPacket packet=new DatagramPacket(new byte[2048],2048);
+      sink.receive(packet);
+      check(packet.getAddress().equals(loop)&&packet.getLength()>28);
+      byte[] bytes=packet.getData();
+      check(bytes[4]==81&&bytes[5]==0&&bytes[24]==9&&bytes[25]==4);
+      Map<Integer,Object> msg=fields(Arrays.copyOfRange(bytes,28,packet.getLength()));
+      Map<Integer,Object> sync=sub(sub(sub(msg,2),2),3),device=sub(sync,2);
+      check(Long.valueOf(32).equals(sync.get(3))&&Long.valueOf(32).equals(sync.get(5)));
+      check(Long.valueOf(416).equals(device.get(9))&&Arrays.equals((byte[])device.get(10),
+          new byte[]{13,72,24,64,0}));
+     }catch(IOException e){
+      if(allowed||state.directCapabilities()!=0)throw e;
+     }
+    }
+   }
+   Attempt attempt=new Attempt();
+   check(state.wifiCapabilities()==0);
+   attempt.checkDirect(false);
+   state.pin=full;state.saved=binding;
+   check(state.wifiCapabilities()!=0);
+   attempt.checkDirect(false); // an opening capability is not a service grant
+   state.pin=null;state.verified=full;state.saved=null;
+   attempt.checkDirect(false);
+   state.current=true;state.synced=true;attempt.checkDirect(false);
+   state.saved=binding;attempt.checkDirect(true); // first account sync, same parent
+   state.pin=full;attempt.checkDirect(true); // previously pinned reconnect
+   state.current=false;attempt.checkDirect(false);
+   state.current=true;state.verified=other;attempt.checkDirect(false);
+   state.verified=full;state.pin=other;attempt.checkDirect(false);
+   state.pin=full;state.pause=binding;attempt.checkDirect(false);
+   state.pause=null;state.enabled=false;attempt.checkDirect(false);
+   state.enabled=true;state.saved="1:"+full;attempt.checkDirect(false);
+   sink.setSoTimeout(100);
+   try{sink.receive(new DatagramPacket(new byte[2048],2048));throw new AssertionError("unexpected hello");}
+   catch(SocketTimeoutException expected){}
+  }
+ }
  static void authorization(LyraAccountAuth parent,KeyPair pc,KeyPair pad)throws Exception{
+  for(int type:new int[]{4,21})firstComputer(parent,type);
+  System.out.println("PASS: PC initial capability vs verified secondary socket, first sync, pause and replacement");
   final int slot=128;
   final Inet4Address mockLocal=(Inet4Address)InetAddress.getByName("192.168.49.2");
   final String service="com.miui.mishare.connectivity:miLyraShareTransfer";
@@ -71,17 +141,20 @@ final class DirectSmoke {
   }
   class Standby implements SynergyProtocol.Invitation {
    Keys selected;
+   boolean after;
+   public boolean afterDisplay(){return after;}
    SynergyProtocol.Request pending;
    public boolean active(){return true;}
    public SynergyProtocol.Gate foreground(){return selected;}
    public void pending(SynergyProtocol.Request t){pending=t;}
    public void status(String s){}
   }
-  for(int test=0;test<5;test++){
+  for(int test=0;test<6;test++){
    Keys keys=new Keys();
    keys.lan=test==4;
    Gate g=keys.transport;
    Standby s=new Standby();
+   s.after=test==5;
    ArrayDeque<byte[]> frames=new ArrayDeque<>();
    LyraAccountAuth sender=new LyraAccountAuth(InboxCheck.id(pc,pad));
    Path[] path={null};
@@ -98,6 +171,12 @@ final class DirectSmoke {
     in.handle(InboxCheck.reply(remote,slot,full,false,r),s);
     check(s.pending==null&&g.requested==0);
     in.handle(InboxCheck.reply(remote,slot,full,true,sender.encrypt(r)),s);
+    if(test==5){
+     check(s.pending==null&&g.requested==0&&logicalMessage(frames.remove(),sender).type==4);
+     check(frames.isEmpty()&&!in.usingSocket()&&parent.ready());
+     System.out.println("PASS: authenticated post-display retry closes before keyboard prompt or direct reservation");
+     continue;
+    }
     check(s.pending!=null&&s.pending.pending()&&g.requested==0&&frames.isEmpty());
     if(test==0){s.pending.dismiss();in.poll(s);check(g.requested==0);continue;}
     s.selected=keys;

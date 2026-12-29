@@ -14,7 +14,9 @@ public final class GlobalHidSmoke {
         return frame(36,bytes(6,concat(number(1,1),bytes(2,raw))));
     }
     static class Pad implements SynergyProtocol.SystemPad {
-        boolean live=true,returnRequested;
+        boolean live=true,returnRequested,prepared=true;
+        int requested;
+        public boolean prepareInput(){requested++;return prepared;}
         public boolean takeBackRequest(){boolean b=returnRequested;returnRequested=false;return b;}
         int entries,moved,clicks,wheel,releases,keys,mods,first;
         public boolean active(){return live;}
@@ -40,6 +42,44 @@ public final class GlobalHidSmoke {
         byte[] offer=frame(44,bytes(1,new byte[0]));
         byte[] enter=frame(44,bytes(3,concat(number(1,2),new byte[]{21,0,0,0,63})));
         byte[] drag=report(1,1,10,0,-1,0,0,0,0),key=report(2,2,0,4,0,0,0,0,0);
+        Pad screen=new Pad();
+        SynergyProtocol.Stream projection=new SynergyProtocol.Stream(screen,f->{throw new AssertionError("mixed mode reply");});
+        projection.receive(concat(frame(37,bytes(1,bytes(1,new byte[0]))),registration,offer,enter,drag));
+        require(!screen.live&&screen.requested==0&&screen.entries==0,"display cannot open input");
+        PcDisplaySmoke video=new PcDisplaySmoke();
+        Pad either=new Pad();
+        List<byte[]> autoReplies=new ArrayList<>();
+        SynergyProtocol.Stream auto=new SynergyProtocol.Stream(either,autoReplies::add);
+        auto.offerDisplay(video,video.local,video.peer);
+        auto.receive(concat(PcDisplaySmoke.frame(1,bytes(1,number(2,1))),registration,offer,enter,drag,key));
+        auto.pollReturn();
+        require(auto.selectedDisplay()==video&&video.extended&&autoReplies.size()==1&&either.requested==0&&
+            either.keys==0&&either.entries==0,"projection locks input out");
+        Pad onlyKeys=new Pad();
+        SynergyProtocol.Stream input=new SynergyProtocol.Stream(onlyKeys,f->{});
+        input.offerDisplay(video,video.local,video.peer);
+        input.receive(concat(registration,offer,enter,drag,key));
+        require(onlyKeys.requested==1&&onlyKeys.entries==1&&onlyKeys.keys==1&&input.selectedDisplay()==null,"background keys");
+        input.receive(PcDisplaySmoke.frame(1,bytes(1,number(2,1))));
+        require(!onlyKeys.live&&input.selectedDisplay()==null,"no escalation to screen");
+        Pad deny=new Pad(){public boolean inputAllowed(){return false;}};
+        SynergyProtocol.Stream noKeys=new SynergyProtocol.Stream(deny,f->{throw new AssertionError();});
+        noKeys.offerDisplay(video,video.local,video.peer);
+        noKeys.receive(concat(registration,offer,enter,drag,key));
+        require(!deny.live&&deny.requested==0&&deny.entries==0&&deny.keys==0,"screen grant never admits keys");
+        System.out.println("PASS: background synergy isolation, screen and keyboard grants independent");
+        Pad pending=new Pad();pending.prepared=false;
+        List<byte[]> sent=new ArrayList<>();
+        SynergyProtocol.Stream waiting=new SynergyProtocol.Stream(pending,sent::add);
+        waiting.receive(registration);
+        require(pending.requested==0&&sent.size()==1,"descriptor must not start HID");
+        waiting.receive(concat(offer,enter,drag,key));
+        require(pending.requested==1&&pending.entries==0&&sent.size()==1,"wait for real input");
+        pending.prepared=true;
+        waiting.pollReturn();waiting.pollReturn();
+        waiting.receive(enter);
+        require(sent.size()==2&&pending.entries==1,"only one deferred acceptance");
+        System.out.println("PASS: display/registration never starts HID, deferred share acceptance only");
         s.receive(concat(registration,offer,drag,key));
         require(replies.size()==2&&pad.moved==0&&pad.keys==0,"await actual pointer handover");
         s.receive(concat(enter,drag,key));

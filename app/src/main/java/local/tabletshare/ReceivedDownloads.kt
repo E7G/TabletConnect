@@ -5,6 +5,8 @@ import android.content.ContentProviderOperation
 import android.content.ContentResolver
 import android.content.ContentValues
 import android.content.Context
+import android.content.ContentUris
+import android.content.Intent
 import android.net.Uri
 import android.os.Environment
 import android.os.ParcelFileDescriptor
@@ -18,6 +20,7 @@ import java.io.InterruptedIOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.util.Locale
+import java.util.WeakHashMap
 import local.tabletshare.lyra.TransferProof
 import local.tabletshare.lyra.PendingBatch
 
@@ -32,6 +35,49 @@ object ReceivedDownloads {
 
     internal class Saved(val uri:Uri, val proof:TransferProof)
 
+    // Identity keys: two files of the same name and digest can have different
+    // rows. Keep no history and never resolve a row by a peer-supplied name.
+    private val published = WeakHashMap<TransferProof,Uri>()
+    private fun rememberPublished(row:Uri,proof:TransferProof) {
+        synchronized(published){ published[proof]=row }
+    }
+    internal data class Download(val uri:Uri,val name:String,val type:String?,val generation:Long)
+    private val viewTypes=setOf("text/plain","application/pdf","image/jpeg","image/png",
+        "image/webp","image/gif","image/heic","video/mp4","video/webm","audio/mpeg","audio/mp4","audio/ogg")
+    // Called only on IO from a visible receipt. Never load other downloads or
+    // grant access to a pending, foreign, moved or resized item.
+    internal fun lookup(context:Context,proof:TransferProof):Download? {
+        val row=synchronized(published){published[proof]}?:return null
+        return try {
+            val id=ContentUris.parseId(row)
+            val root=MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            if(id<=0||ContentUris.withAppendedId(root,id)!=row)return null
+            val cols=arrayOf(MediaStore.MediaColumns._ID,MediaStore.MediaColumns.IS_PENDING,
+                MediaStore.MediaColumns.OWNER_PACKAGE_NAME,MediaStore.MediaColumns.RELATIVE_PATH,
+                MediaStore.MediaColumns.SIZE,MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.MIME_TYPE,MediaStore.MediaColumns.GENERATION_MODIFIED,
+                MediaStore.MediaColumns.IS_TRASHED)
+            context.contentResolver.query(row,cols,null,null,null)?.use { c ->
+                if(!c.moveToFirst()||c.count!=1||cols.indices.any{c.isNull(it)}||
+                    c.getLong(0)!=id||c.getInt(1)!=0||c.getString(2)!=context.packageName||
+                    c.getString(3)!=Environment.DIRECTORY_DOWNLOADS+"/"||c.getLong(4)!=proof.size||
+                    c.getInt(8)!=0)return null
+                val name=c.getString(5)
+                if(name.isBlank()||name.startsWith('.')||name.length>255||
+                    name.any{it=='/'||it=='\\'||it.isISOControl()||it.category==CharCategory.FORMAT})return null
+                val ext=name.substringAfterLast('.', "").lowercase(Locale.ROOT)
+                val mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                Download(row,name,mime?.takeIf{it in viewTypes&&it==c.getString(6)},c.getLong(7))
+            }
+        }catch(_:Exception){null}
+    }
+    internal fun chooser(context:Context,proof:TransferProof,shown:Download):Intent? {
+        if(shown.type==null||lookup(context,proof)!=shown)return null
+        val view=Intent(Intent.ACTION_VIEW).setDataAndType(shown.uri,shown.type)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        return Intent.createChooser(view,"选择应用打开")
+    }
+
     private fun create(resolver:ContentResolver,name:String):Uri {
         val ext=name.substringAfterLast('.', "").lowercase(Locale.ROOT)
         val mime=MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
@@ -45,19 +91,56 @@ object ReceivedDownloads {
         return resolver.insert(collection,values) ?: throw IOException("无法创建下载文件")
     }
 
-    private fun release(resolver:ContentResolver,rows:List<Uri>,grant:()->Unit) {
+    // No collection queries or lookups by name. The provider may have
+    // published the files despite the caller not receiving the IPC response.
+    private class Publication(context:Context):PendingBatch.Publication<Uri>{
+        private val resolver=context.contentResolver
+        private val owner=context.packageName
+        override fun state(row:Uri):PendingBatch.State {
+            val unknown=PendingBatch.State.UNKNOWN
+            return try {
+                val id=android.content.ContentUris.parseId(row)
+                val columns=arrayOf(MediaStore.MediaColumns._ID, MediaStore.MediaColumns.IS_PENDING,
+                    MediaStore.MediaColumns.OWNER_PACKAGE_NAME)
+                resolver.query(row,columns,null,null,null)?.use { c ->
+                    if(!c.moveToFirst()||c.count!=1||c.isNull(0)||c.getLong(0)!=id||
+                        c.isNull(1)||c.getString(2)!=owner)unknown
+                    else when(c.getInt(1)){
+                        1->PendingBatch.State.PENDING
+                        0->PendingBatch.State.PUBLISHED
+                        else->unknown
+                    }
+                }?:unknown
+            }catch(_:Exception){unknown}
+        }
+        override fun deleteIfPending(row:Uri){
+            // Recheck at mutation time too; never fall back to an unconditional delete.
+            resolver.delete(row, "${MediaStore.MediaColumns.IS_PENDING}=? AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME}=?",
+                arrayOf("1",owner))
+        }
+        fun rollback(row:Uri){
+            try{discard(row)}catch(_:Exception){android.util.Log.w("TabletDirect","清理待发布下载项失败")}
+        }
+    }
+
+    private fun release(resolver:ContentResolver,rows:List<Uri>,publication:Publication,grant:()->Unit) {
         checkInterrupted()
         if(rows.size==1) {
             val ready=ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING,0) }
             grant()
-            if(resolver.update(rows.single(),ready,null,null)!=1) throw IOException("未发布下载项")
+            try{
+                if(resolver.update(rows.single(),ready,null,null)!=1) throw IOException("未发布下载项")
+            }catch(e:Exception){publication.reconcile(rows,e)}
         } else if(rows.isNotEmpty()){
             val operations=ArrayList(rows.map { uri ->
                 ContentProviderOperation.newUpdate(uri).withValue(MediaStore.MediaColumns.IS_PENDING,0).withExpectedCount(1).build()
             })
             checkInterrupted()
             grant()
-            resolver.applyBatch(MediaStore.AUTHORITY,operations)
+            try{
+                val result=resolver.applyBatch(MediaStore.AUTHORITY,operations)
+                if(result.size!=rows.size||result.any{it.count!=1})throw IOException("发布结果不完整")
+            }catch(e:Exception){publication.reconcile(rows,e)}
         }
     }
 
@@ -79,6 +162,7 @@ object ReceivedDownloads {
     internal fun pending(context:Context,grant:()->Unit):PendingBatch.Store<Uri> =
         object:PendingBatch.Store<Uri> {
             private val resolver=context.contentResolver
+            private val publication=Publication(context)
             override fun checkGrant() { checkInterrupted(); grant() }
             override fun available()=primaryAvailable(context)
             override fun insert(name:String)=create(resolver,name)
@@ -102,11 +186,9 @@ object ReceivedDownloads {
                 val fd=resolver.openFileDescriptor(row,"r") ?: throw IOException("无法回读下载文件")
                 return ParcelFileDescriptor.AutoCloseInputStream(fd)
             }
-            override fun publish(rows:List<Uri>)=release(resolver,rows,::checkGrant)
-            override fun discard(row:Uri){
-                runCatching { resolver.delete(row,null,null) }
-                    .onFailure { android.util.Log.w("TabletDirect","清理待发布下载项失败") }
-            }
+            override fun publish(rows:List<Uri>)=release(resolver,rows,publication,::checkGrant)
+            override fun rememberPublished(row:Uri,proof:TransferProof)=ReceivedDownloads.rememberPublished(row,proof)
+            override fun discard(row:Uri)=publication.rollback(row)
         }
 
     internal fun publishChecked(context: Context, files: List<File>,
@@ -115,6 +197,7 @@ object ReceivedDownloads {
         val verified = ArrayList<Saved>()
         val resolver = context.contentResolver
         val created = ArrayList<Uri>()
+        val publication=Publication(context)
         var phase = "核验队列"
         try {
             if (received != null && received.size != files.size) throw IOException("校验清单不完整")
@@ -154,14 +237,18 @@ object ReceivedDownloads {
             checkInterrupted()
             // Publish the whole batch only after every file has been copied successfully.
             phase = "发布下载项"
-            release(resolver,created,checkGrant)
+            release(resolver,created,publication,checkGrant)
+            verified.forEach{rememberPublished(it.uri,it.proof)}
             return verified
         } catch (failure: Exception) {
             // Never log exception text (can include document names and URIs).
             android.util.Log.w("TabletDirect","下载保存停止："+phase+" "+failure.javaClass.simpleName)
             // Only these newly created rows belong to this transaction. Existing downloads
             // (including same-named files) are never overwritten or deleted.
-            created.forEach { uri -> runCatching { resolver.delete(uri, null, null) } }
+            val interrupted=Thread.interrupted()
+            try{created.forEach(publication::rollback)}
+            finally{if(interrupted)Thread.currentThread().interrupt()}
+            if(failure is PendingBatch.PublicationUnknown)throw failure
             throw SaveException(failure)
         }
     }

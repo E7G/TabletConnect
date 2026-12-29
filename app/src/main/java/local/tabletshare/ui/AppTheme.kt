@@ -30,7 +30,10 @@ import androidx.compose.material3.*
 @Composable fun InterconnectivityTheme(content: @Composable () -> Unit) {
     val dark = isSystemInDarkTheme()
     MaterialTheme(colorScheme = if (dark) darkColorScheme(
-        primary = Color(0xff91baff), surface = Color(0xff101114), surfaceContainerLow = Color(0xff202226)
+        primary = Color(0xff99c2ff), onPrimary=Color(0xff082954),
+        surface = Color(0xff101114), surfaceContainerLow = Color(0xff202226),
+        secondaryContainer=Color(0xff233855),onSecondaryContainer=Color(0xffc7dfff),
+        onSurface=Color(0xfff6f7fa),onSurfaceVariant=Color(0xffc1c6d1)
     ) else lightColorScheme(
         primary = Color(0xff2368eb), onPrimary = Color.White, surface = Color(0xfff4f5f9),
         surfaceContainerLow = Color.White, secondaryContainer = Color(0xffe6efff),
@@ -55,9 +58,9 @@ import androidx.compose.material3.*
     }
 }
 
-@Composable fun PageContent(bottom: Int = 24, content: @Composable ColumnScope.() -> Unit) {
+@Composable fun PageContent(bottom: Int = 24, maxPageWidth: Int = 820, content: @Composable ColumnScope.() -> Unit) {
     Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface), contentAlignment = Alignment.TopCenter) {
-        Column(Modifier.widthIn(max = 820.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(top = 16.dp, bottom = bottom.dp), verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
+        Column(Modifier.widthIn(max = maxPageWidth.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp).padding(top = 16.dp, bottom = bottom.dp), verticalArrangement = Arrangement.spacedBy(16.dp), content = content)
     }
 }
 

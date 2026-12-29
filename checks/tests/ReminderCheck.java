@@ -23,6 +23,22 @@ final class ReminderCheck {
         check(a.remaining(first,40)==0);
         check(a.take(first,50)==null);
         Item second=a.peek(60);
+        for (int type:new int[]{1,2,4,14,21}) {
+            String id="AABBCCDD",full=id.repeat(8);
+            PcSendRoute shown=type<=2?PcSendRoute.forHandheld(type,id,full):new PcSendRoute(type,id,full);
+            PcSendRoute next=type<=2?PcSendRoute.forHandheld(type,id,full):new PcSendRoute(type,id,full);
+            check(FileReminder.matchesSelection(shown,shown,a,a,null,null));
+            check(FileReminder.matchesSelection(shown,shown,a,a,second,second));
+            check(!FileReminder.matchesSelection(shown,shown,a,a,first,second));
+            check(!FileReminder.matchesSelection(shown,shown,a,a,null,second));
+            check(!FileReminder.matchesSelection(shown,shown,a,a,first,null));
+            check(!FileReminder.matchesSelection(shown,next,a,a,second,second));
+            check(!FileReminder.matchesSelection(shown,shown,a,b,second,second));
+            check(!FileReminder.matchesSelection(shown,shown,null,null,null,null));
+            shown.revoke();
+            check(!FileReminder.matchesSelection(shown,shown,a,a,second,second));
+        }
+        System.out.println("PASS: file picker 45 route, channel, reminder replacement and revocation checks");
         check(a.take(second,70)==second && a.take(second,80)==null);
         check(a.remaining(second,71)==0);
         a.observe(files,90);

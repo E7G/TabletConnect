@@ -4,6 +4,7 @@ package local.tabletshare
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.*
 import android.net.wifi.ScanResult
 import android.net.wifi.WifiInfo
@@ -21,6 +22,14 @@ import java.util.concurrent.atomic.AtomicReference
 
 // Main-thread session registry. Never restores or initiates a session from persisted endpoints.
 internal object PeerLinks {
+    // The visible phone card or its explicit notification watch owns the
+    // only local notification grant. It is
+    // never restored when another device or a replacement channel appears.
+    val phoneNotices=AtomicReference<PhoneTopic?>()
+    fun endNotices(grant:PhoneTopic){
+        phoneNotices.compareAndSet(grant,null)
+        grant.close()
+    }
     data class View(val target: LanDiscovery.Target, val message: String,
                     val online: Boolean = false, val active: Boolean = true)
     val states = mutableStateMapOf<String, View>()
@@ -28,6 +37,7 @@ internal object PeerLinks {
         val token=java.util.UUID.randomUUID().toString()
     }
     val reminders = mutableStateMapOf<String,Reminder>()
+    var reminderSlot: ((LanDiscovery.Target,LyraChannel)->FileReminder?)? = null
     var setReminders: ((LanDiscovery.Target,Boolean)->Unit)? = null
     @Volatile var inbox: ExpressInbox.Gate? = null
     val requests = mutableStateMapOf<String,SynergyProtocol.Request>()
@@ -51,10 +61,11 @@ internal object PeerLinks {
         }
     }
     fun unbind(target: LanDiscovery.Target) {
+        PhoneNoticeWatch.tokenFor(target)?.let{PhoneNoticeWatch.stopIf(it)}
         FindPad.release(target)
         CenterPanelState.remove(target)
         if(bindings[target.id]?.first === target){
-            PcTextSync.current?.takeIf { it.peer === target }?.let { PcTextSync.stop(it) }
+            PcTextSync.detach(target.id,target)
             routes.remove(target.id)?.revoke()
             dismissRequest(target.id)
             bindings.remove(target.id)
@@ -62,13 +73,10 @@ internal object PeerLinks {
     }
     fun route(target:LanDiscovery.Target):PcSendRoute? =
         if(target.type==4 || target.type==14 || target.type==21) shareRoute(target) else null
-    // Only the clipboard and its opt-in file hints extend to tablets.
+    // Clipboard scope is distinct from PC-only projection and input.
+    // This selector does not grant writes, content requests or subscriptions.
     fun clipboardRoute(target:LanDiscovery.Target):PcSendRoute? =
-        if (target.type==2) shareRoute(target) else route(target)
-    // Phone file notices are limited to a visible, explicitly chosen session.
-    // This does not enroll the phone in continuous text or background hints.
-    fun fileClipboardRoute(target:LanDiscovery.Target):PcSendRoute? =
-        if(target.type==1)shareRoute(target) else clipboardRoute(target)
+        if(ContinuityText.supportsPeer(target.type))shareRoute(target) else null
     fun shareRoute(target:LanDiscovery.Target):PcSendRoute? {
         val ticket=routes[target.id] ?: return null
         if(!ticket.matches(ticket.token(),target.type,pinned(target)))return null
@@ -117,7 +125,7 @@ internal object PeerLinks {
     }
     fun stopOne(c:Context,id:String) {
         pending.remove(id)
-        PcTextSync.current?.takeIf { it.peer.id == id }?.let { PcTextSync.stop(it) }
+        PcTextSync.detach(id)
         dismissRequest(id)
         routes.remove(id)?.revoke()
         TextSync.end(id)
@@ -167,7 +175,7 @@ class PeerLinkService : Service() {
         val slot = FileReminder()
         @Volatile var wantsReminders = false
         @Volatile var actions=false
-        var centerWorker:Job?=null
+        @Volatile var centerWorker:Job?=null
         var job: Job? = null
         @Volatile var revoked=false
         fun end() {
@@ -190,10 +198,17 @@ class PeerLinkService : Service() {
     private val net by lazy { getSystemService(ConnectivityManager::class.java) }
     private var retry: Job? = null
     private var misses = 0
+    private var checkRestore = true
+    private val reconnectPolicy=ReconnectPolicy.Discovery()
+    private val screenPower by lazy { getSystemService(android.os.PowerManager::class.java) }
     @Volatile private var wifi: Network? = null
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) {
             scope.launch {
+                if(wifi!=network){
+                    reconnectPolicy.reset()
+                    checkRestore=true
+                }
                 wifi = network
                 misses = 0
                 plan(300)
@@ -211,7 +226,14 @@ class PeerLinkService : Service() {
     }
     private val screenOff = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if(intent.action==Intent.ACTION_SCREEN_ON || intent.action==Intent.ACTION_USER_PRESENT){
+                misses=0
+                if(missing().isNotEmpty())plan(100)
+                return
+            }
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                PhoneNoticeWatch.stop()
+                PeerLinks.phoneNotices.get()?.let{PeerLinks.endNotices(it)}
                 PhoneRelayWatch.stop()
                 GlobalKeyboard.stop()
                 PcTextSync.stop()
@@ -220,6 +242,8 @@ class PeerLinkService : Service() {
                 sessions.values.forEach { it.slot.enable(false) }
                 PeerLinks.reminders.clear()
                 PeerLinks.requests.keys.toList().forEach(PeerLinks::dismissRequest)
+                discovery.stop()
+                plan(500)
                 refresh()
             }
         }
@@ -228,13 +252,21 @@ class PeerLinkService : Service() {
         super.onCreate()
         powerMonitor.register(this)
         PhoneRelayWatch.clearOrphans(this)
-        registerReceiver(screenOff,android.content.IntentFilter(Intent.ACTION_SCREEN_OFF),Context.RECEIVER_NOT_EXPORTED)
-        PcTextSync.changed = ::refresh
+        PhoneNoticeWatch.clearOrphans(this)
+        registerReceiver(screenOff,android.content.IntentFilter(Intent.ACTION_SCREEN_OFF).apply{
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        },Context.RECEIVER_NOT_EXPORTED)
+        PcTextSync.changed = ::refreshNotification
         // Do not republish share shortcuts and clipboard prompts on every chunk.
         QuickReceive.changed = ::refreshNotification
         GlobalKeyboard.service=scope
         GlobalKeyboard.refresh=::refreshNotification
         PeerLinks.onVisible = ::resumeKnown
+        PeerLinks.reminderSlot={peer,ch ->
+            sessions[peer.id]?.takeIf { it.target===peer && it.link.get()===ch &&
+                it.synced.get() && !it.revoked }?.slot
+        }
         PeerLinks.setReminders={peer,on ->
             val s=sessions[peer.id]
             if(s!=null && s.target===peer && s.synced.get() && (!on||PeerLinks.clipboardRoute(peer)!=null)){
@@ -264,26 +296,79 @@ class PeerLinkService : Service() {
     private fun resumeKnown(t: LanDiscovery.Target) {
         if (wifi == null || needsLan() || !AutoLinks.enabled(this)) return
         val binding = missing()[t.id] ?: return
-        if (!binding.startsWith(t.type.toString()+":")) return
+        if (!binding.startsWith(t.type.toString()+":")||
+            !reconnectPolicy.due(binding,SystemClock.elapsedRealtime())) return
         start(t,ShareDeviceSettings.load(this).name,binding.substringAfter(':'))
+        if(missing().isEmpty()){discovery.stop();retry?.cancel()}
         refresh()
     }
     private fun plan(wait: Long) {
         retry?.cancel()
-        if (wifi == null || !AutoLinks.enabled(this) || missing().isEmpty()) {
+        if (destroying || wifi == null || !AutoLinks.enabled(this) || missing().isEmpty()) {
             discovery.stop()
             return
         }
         retry = scope.launch {
             delay(wait)
-            if (needsLan() || wifi == null || missing().isEmpty()) return@launch
-            discovery.startOverview(object: LanDiscovery.Listener {
-                override fun found(t: LanDiscovery.Target) = resumeKnown(t)
-                override fun status(text: String) = Unit
-            })
-            delay(16000)
-            misses = minOf(5,misses+1)
-            plan(minOf(45000L,2000L shl misses))
+            while(isActive && !destroying){
+                discovery.stop()
+                if(needsLan()||wifi==null)return@launch
+                val known=AutoLinks.automatic(this@PeerLinkService)
+                reconnectPolicy.retain(known.values)
+                val absent=known.filterKeys{!sessions.containsKey(it)}
+                if(absent.isEmpty())return@launch
+                val now=SystemClock.elapsedRealtime()
+                val awake=screenPower.isInteractive
+                val eligible=absent.filterValues{reconnectPolicy.due(it,now)}
+                if(eligible.isNotEmpty()){
+                    if(eligible.values.any { it.startsWith("1:") })
+                        android.util.Log.i("TabletLink","PHONE_DISCOVERY_WAIT")
+                    if(eligible.values.any { it.startsWith("2:") })
+                        android.util.Log.i("TabletLink","TABLET_DISCOVERY_WAIT")
+                    if(eligible.values.any { it.startsWith("4:") || it.startsWith("21:") })
+                        android.util.Log.i("TabletLink","COMPUTER_DISCOVERY_WAIT")
+                    val listener=object:LanDiscovery.Listener{
+                        override fun boundType(serviceName:String):Int =
+                            eligible[serviceName]?.substringBefore(':')?.toIntOrNull() ?: -1
+                        // Fixed phase names only. Never log the service name, address,
+                        // device ID, endpoint or TXT record.
+                        override fun progress(key:String,step:LanDiscovery.Listener.Step){
+                            val kind=when(boundType(key)){
+                                1 -> "PHONE"
+                                2 -> "TABLET"
+                                4,14,21 -> "COMPUTER"
+                                else -> return
+                            }
+                            android.util.Log.i("TabletLink",kind+"_DISCOVERY_"+step.name)
+                        }
+                        override fun interested(serviceName:String):Boolean{
+                            val id=serviceName.uppercase(java.util.Locale.ROOT)
+                            val expected=eligible[id]?:return false
+                            return !destroying&&wifi!=null&&!sessions.containsKey(id)&&
+                                missing()[id]==expected&&reconnectPolicy.due(expected,SystemClock.elapsedRealtime())
+                        }
+                        override fun allowLateRefresh(serviceName:String,type:Int):Boolean =
+                            awake && screenPower.isInteractive && !needsLan() &&
+                                eligible[serviceName]?.startsWith("$type:")==true && interested(serviceName)
+                        override fun found(t:LanDiscovery.Target)=resumeKnown(t)
+                        override fun status(text:String)=Unit
+                        override fun interrupted(){
+                            if(!destroying){
+                                android.util.Log.i("TabletLink","DISCOVERY_INTERRUPTED")
+                                plan(4000)
+                            }
+                        }
+                    }
+                    if(awake && checkRestore && transferUnlocked()){
+                        checkRestore=false
+                        discovery.watchAfterRestore(listener,eligible.keys){
+                            !destroying && transferUnlocked() && !needsLan()
+                        }
+                    }else if(awake)discovery.watchOverview(listener) else discovery.startOverview(listener)
+                }
+                delay(reconnectPolicy.next(absent.values,now,awake,misses))
+                if(!awake)misses=minOf(5,misses+1)
+            }
         }
     }
     private fun start(t: LanDiscovery.Target, name: String, pin: String?) {
@@ -295,6 +380,12 @@ class PeerLinkService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if(intent?.action==AutoLinks.VISIBLE_RESTORE){
+            // This start comes from the resumed UI, not a boot receiver.
+            // Never replay a previously refused remote request.
+            locateHint=false
+            FindPad.clearFailure(this)
+        }
         val id = intent?.getStringExtra("id")
         if(intent?.action?.startsWith(FindPad.STOP)==true){
             FindPad.stopIf(intent.action)
@@ -303,7 +394,7 @@ class PeerLinkService : Service() {
         } else if (intent?.action?.startsWith(QuickReceive.STOP_PREFIX) == true) {
             intent.action?.let { QuickReceive.stopIfCurrent(it) }
         } else if (intent?.action?.startsWith(PcTextSync.STOP) == true) {
-            PcTextSync.current?.takeIf { it.action == intent.action }?.let { PcTextSync.stop(it) }
+            PcTextSync.current?.takeIf { it.action == intent.action }?.let { PcTextSync.disableAll(this,it) }
             // Never route this action through DISCONNECT, which also forgets devices.
         } else if (id!=null && PeerLinks.stopping(intent)) {
             // The confirmed UI already removed the selected binding. Never
@@ -335,6 +426,22 @@ class PeerLinkService : Service() {
 
     private val fileNotices=FileNotices()
     private val shareTargets=ShareTargets()
+    private var destroying=false
+    private var locatePlayback=false
+    private var locateHint=Build.VERSION.SDK_INT>=37
+    // Existing user-visible link service only. Do not start a playback
+    // service at boot, on discovery, or in response to a status query.
+    internal fun locateMode(on:Boolean) {
+        check(android.os.Looper.myLooper()===android.os.Looper.getMainLooper())
+        if(on)check(!destroying&&sessions.isNotEmpty())
+        if(locatePlayback==on)return
+        locatePlayback=on
+        if(destroying)return
+        try{refreshNotification()}catch(e:RuntimeException){
+            locatePlayback=false
+            throw e
+        }
+    }
     private fun refresh() {
         fileNotices.update(this)
         shareTargets.refresh(this)
@@ -358,41 +465,53 @@ class PeerLinkService : Service() {
             !session.revoked && session.synced.get() && QuickReceive.pcAuto(this,session.target)
         }
         val keys=GlobalKeyboard.current
-        val label = if(keys!=null) "全局键鼠 · "+keys.status
-            else if(grant != null) "正在接收${grant.peer.kind}文字 · 熄屏或断线即停止"
+        val label = if(keys!=null) when{
+                keys.displaying->keys.status
+                keys.deciding->"正在识别电脑协同请求"
+                else->"全局键鼠 · "+keys.status
+            }
             else if(QuickReceive.message!=null) QuickReceive.message.orEmpty()
             else if(PeerLinks.reminders.isNotEmpty()) "有文件待确认 · 点按打开设备中心"
             else if(PeerLinks.requests.values.any{it.pending()}) "电脑请求键鼠协同 · 打开设备中心确认"
+            else if(locateHint&&!locatePlayback&&AutoLinks.hasLocateGrant(this)) "点按打开跨端智联，恢复后台响铃查找"
             else if (sessions.isEmpty()) "等待已验证设备上线" else if (count == 0) "正在验证附近设备…" else "已同步 " + count + " 台设备" +
                 (if(pcAuto)" · 电脑自动收件已开启" else if(sessions.values.any { it.wantsReminders }) " · 文件提醒已开启" else "")
         val builder = Notification.Builder(this,channel)
             .setSmallIcon(R.drawable.ic_connect_tile).setContentTitle("跨端智联")
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setContentText(label).setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true)
+            .setContentText(if(grant==null)label else "文字接收 · "+grant.members.size+" 台 · "+label).setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true)
         if(keys!=null){
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                .setContentTitle("键鼠共享 · "+keys.peer.name)
-                .addAction(Notification.Action.Builder(null,"停止共享",keys.stopIntent).build())
-                .addAction(Notification.Action.Builder(null,"移回电脑",keys.backIntent).build())
+                .setContentTitle((if(keys.displaying)"电脑投屏" else if(keys.deciding)"电脑协同" else "键鼠共享")+" · "+keys.peer.name)
+                .addAction(Notification.Action.Builder(null,if(keys.displaying)"结束投屏" else "停止共享",keys.stopIntent).build())
+            if(keys.displaying){
+                keys.projection?.takeUnless{it.attached()}?.let{
+                    builder.setContentIntent(it.open)
+                        .addAction(Notification.Action.Builder(null,"显示画面",it.open).build())
+                }
+            }else if(!keys.deciding)builder.addAction(Notification.Action.Builder(null,"移回电脑",keys.backIntent).build())
         }
         if (grant != null) {
+            if(grant.members.values.any{it.out!=null})builder.setSubText(PcTextSync.BIDIRECTIONAL)
             builder.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE)
-                .setWhen(System.currentTimeMillis() + PcTextWindow.DURATION_MS -
-                    (SystemClock.elapsedRealtime() - grant.start))
-                .setUsesChronometer(true).setChronometerCountDown(true)
-                .addAction(Notification.Action.Builder(null,"停止接收文字",grant.stop).build())
+                .addAction(Notification.Action.Builder(null,"关闭全部剪贴板",grant.stop).build())
         } else if(keys==null)builder.addAction(Notification.Action.Builder(null,"管理连接",manage).build())
         QuickReceive.stopIntent()?.let { action ->
             val stop=PendingIntent.getService(this, 56, Intent(this,PeerLinkService::class.java).setAction(action),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_ONE_SHOT)
             builder.addAction(Notification.Action.Builder(null,"取消收件",stop).build())
         }
-        if(grant==null&&keys==null) {
+        if(keys==null) {
             if(QuickReceive.message!=null&&QuickReceive.detail.isNotEmpty()){
-                builder.setStyle(Notification.BigTextStyle().bigText(label+"\n"+QuickReceive.detail))
+                builder.setStyle(Notification.BigTextStyle().bigText((if(grant==null)"" else "正在接收文字 · ")+label+"\n"+QuickReceive.detail))
             }
             QuickReceive.percent?.let { builder.setProgress(100,it.coerceAtLeast(0),it<0) }
             if(QuickReceive.savedBatch) {
+                QuickReceive.receiptIntent(this)?.let { tap ->
+                    // On failure, only the labelled action opens the previous batch.
+                    if(!QuickReceive.previousReceipt)builder.setContentIntent(tap)
+                    builder.addAction(Notification.Action.Builder(null,QuickReceive.receiptLabel,tap).build())
+                }
                 val downloads=Intent(DownloadManager.ACTION_VIEW_DOWNLOADS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 if(downloads.resolveActivity(packageManager)!=null){
                     val view=PendingIntent.getActivity(this,57,downloads,PendingIntent.FLAG_IMMUTABLE)
@@ -400,17 +519,21 @@ class PeerLinkService : Service() {
                 }
             }
         }
-        startForeground(PcTextSync.NOTIFICATION,builder.build())
+        val type=ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
+            (if(locatePlayback) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0)
+        startForeground(PcTextSync.NOTIFICATION,builder.build(),type)
     }
 
     private suspend fun runLink(s: Session,name: String) {
         val target = s.target
         val id = target.id
         var status = "正在检查设备证书"
+        val phonePresence=if(target.type==1)LyraNetworking.SharePresence() else null
         fun show(msg: String) {
             if (sessions[id] !== s || PeerLinks.states[id]?.active != true) return
             status = msg
-            PeerLinks.states[id] = PeerLinks.View(target,msg,s.synced.get())
+            val online=s.synced.get()
+            PeerLinks.states[id] = PeerLinks.View(target,msg,online)
         }
         val task = scope.async(Dispatchers.IO) {
             runCatching {
@@ -424,10 +547,12 @@ class PeerLinkService : Service() {
                     val phoneRelay=target.type==1 && mediaAvailable(applicationContext)
                     val lock=getSystemService(KeyguardManager::class.java)
                     val power=getSystemService(android.os.PowerManager::class.java)
-                    fun remindersAllowed() = (pc||target.type==2) && s.wantsReminders && !s.revoked && s.synced.get() &&
-                        power.isInteractive && !lock.isDeviceLocked && TextSync.channels[id]===s.link.get() &&
+                    val clipboardPeer=ContinuityText.supportsPeer(target.type)
+                    fun remindersAllowed(unlocked:Boolean) = unlocked && clipboardPeer && s.wantsReminders &&
+                        !s.revoked && s.synced.get() && TextSync.channels[id]===s.link.get() &&
                         s.link.get()?.lanEndpoint()!=null
                     val invitation=object:SynergyProtocol.Invitation{
+                        override fun afterDisplay()=pc&&PcProjection.exits.quiet(own.verifiedPeer(),SystemClock.elapsedRealtime())
                         override fun foreground():SynergyProtocol.Gate? {
                             val grant=PeerLinks.synergy?:return null
                             return grant.second.takeIf { grant.first===s.link.get()&&it.active() }
@@ -438,12 +563,12 @@ class PeerLinkService : Service() {
                             val grant=PeerLinks.synergy
                             if(grant?.first===link && grant.second is SynergyProtocol.SystemPad)
                                 return grant.second.active()
-                            return (s.actions||foreground()!=null)&&power.isInteractive&&!lock.isDeviceLocked&&
+                            return (s.actions||foreground()!=null)&&transferUnlocked(power,lock)&&
                                 link.lanEndpoint()!=null
                         }
                         override fun pending(request:SynergyProtocol.Request){
                             scope.launch{
-                                if(sessions[id]!==s||!active()||!s.actions||!request.pending()||
+                                if(sessions[id]!==s||!active()||!s.actions||!request.pending()||afterDisplay()||
                                     PeerLinks.route(target)==null){
                                     request.dismiss()
                                     return@launch
@@ -473,18 +598,24 @@ class PeerLinkService : Service() {
                     // Only the *current* verified channel is eligible. Its child
                     // must separately prove possession of the parent's key.
                     val handheld=target.type==1 || target.type==2
+                    fun pcRadio(child:Boolean):Boolean {
+                        if(!pc||s.revoked)return false
+                        val link=s.link.get()?:return false
+                        return AutoLinks.computerRadio(applicationContext,id,target.type,s.pin,
+                            own.verifiedPeer(),s.synced.get(),TextSync.channels[id]===link,child)
+                    }
                     fun handheldDirect()=handheld && !s.revoked && s.synced.get() &&
                         AutoLinks.handheldDirect(applicationContext,id,target.type,own.verifiedPeer())
-                    val automatic=QuickReceive.gate(applicationContext, type=target.type, trustedDirect={
+                    fun fileGate(epoch:ExpressInbox.ScreenWindow.Epoch)=QuickReceive.gate(applicationContext,epoch,type=target.type, trustedDirect={
                         handheldDirect() || (pc && s.synced.get() && !s.revoked &&
                             AutoLinks.rememberedComputer(applicationContext,id,target.type,own.verifiedPeer()))
                     }) {
                         val link=s.link.get()
                         !s.revoked && s.synced.get() && link!=null &&
-                            TextSync.channels[id]===link && link.lanEndpoint()!=null
+                            TextSync.channels[id]===link && link.lanEndpoint()!=null &&
+                            (!pc || !PeerLinks.receiving && PeerLinks.lanInbox?.first!==link)
                     }
-                    val combined=LyraChannel.Services(automatic,invitation)
-                    val mobilePresence = if(handheld) LyraNetworking.SharePresence() else null
+                    val mobilePresence = phonePresence ?: if(handheld) LyraNetworking.SharePresence() else null
                     val centerGate=CenterChannel(object:CenterChannel.Host {
                         override fun live():Boolean {
                             if(!s.synced.get()||s.revoked)return false
@@ -498,7 +629,13 @@ class PeerLinkService : Service() {
                         override fun powerState()=battery?.let{CenterChannel.packPower(it.percent,it.plugged)}?:-1
                         override fun queryBattery()=handheld
                         override fun phonePeer()=target.type==1
+                        override fun powerPanelVisible()=CenterPanelState.visible(target)
                         override fun desktop()=pc
+                        override fun phoneRequestVerified(){
+                            scope.launch {
+                                if(sessions[id]===s&&target.type==1&&live())CenterPanelState.clearRefusal(target)
+                            }
+                        }
                         override fun observed(percent:Int,plug:Int){
                             scope.launch {
                                 if(sessions[id]===s&&live()){
@@ -508,8 +645,12 @@ class PeerLinkService : Service() {
                             }
                         }
                         override fun allowsRing()=live() && AutoLinks.ringAllowed(applicationContext,target,own.verifiedPeer())
-                        override fun ring(method:Int)=FindPad.handle(applicationContext,target,method,
-                            {AutoLinks.alarmAllowed(applicationContext,target,own.verifiedPeer())}){allowsRing()}
+                        override fun sounding()=FindPad.soundingFor(target)
+                        @Volatile private var acceptedTone:LocateTone.Playback?=null
+                        override fun playback()=acceptedTone
+                        override fun ring(method:Int)=FindPad.handle(this@PeerLinkService,target,method,
+                            {AutoLinks.alarmAllowed(applicationContext,target,own.verifiedPeer())},
+                            {acceptedTone=it}){allowsRing()}
                     })
                     val listener = object : LyraChannel.Listener {
                         // Do not use the PC service profile for tablets. Only their physical
@@ -518,33 +659,66 @@ class PeerLinkService : Service() {
                         // binding before accepting a child and every command.
                         override fun center()=if(s.synced.get()&&!s.revoked)centerGate else null
                         private var centerPublished=false
-                        // The sender's device center may have one channel per
-                        // peer type. Never dial for a passive background update.
+                        // One foreground visit, not a recurring background poll.
+                        // Tell a missing locate grant apart from a peer refusal.
                         private val probe=CenterChannel.Probe()
-                        private fun ensurePower(){
+                        private val welcome=CenterChannel.Welcome()
+                        private var locateGrant:Boolean?=null
+                        private var nextGrantCheck=0L
+                        private var nextManualCard=0L
+                        private fun ensurePower(explicit:Boolean=false){
                             if(target.type!=1)return
                             val service=mobilePresence?:return
                             val parent=s.link.get()?:return
                             val seen=CenterPanelState.visible(target)
-                            if(!probe.schedule(SystemClock.elapsedRealtime(),seen,
-                                    seen&&service.centerAvailable()&&centerGate.active()&&!centerGate.hasInbound()))return
+                            val now=SystemClock.elapsedRealtime()
+                            val online=service.centerAvailable()&&centerGate.active()
+                            val inbound=centerGate.hasInbound()
+                            if(!explicit&&now>=nextGrantCheck&&online){
+                                nextGrantCheck=now+1500
+                                val allowed=AutoLinks.ringAllowed(applicationContext,target,own.verifiedPeer())
+                                if(allowed!=locateGrant){
+                                    locateGrant=allowed
+                                    android.util.Log.i("TabletCenter",if(allowed)"PHONE_GRANT_ON" else "PHONE_GRANT_OFF")
+                                }
+                            }
+                            val automatic=!explicit&&welcome.ready(now,online,locateGrant==true,inbound)
+                            val powerOnly=!automatic&&!explicit
+                            if(!explicit&&s.centerWorker?.isActive==true)return
+                            if(powerOnly&&!probe.schedule(now,seen,seen&&online&&!inbound&&
+                                    (locateGrant!=true||welcome.consumed())))return
                             scope.launch {
                                 if(sessions[id]!==s||s.revoked||s.centerWorker?.isActive==true){
-                                    probe.finished();return@launch
+                                    if(powerOnly)probe.finished()
+                                    return@launch
                                 }
                                 val worker=launch(start=CoroutineStart.LAZY) worker@{
                                     fun current()=service.centerAvailable()&&TextSync.channels[id]===parent&&centerGate.active()
-                                    delay(1500)
-                                    if(!current()||!CenterPanelState.visible(target)||centerGate.hasInbound()||
-                                        CenterPanelState.recent(target)||CenterPanelState.manualBusy(target)||
-                                        CenterPanelState.refusal(target)!=null)return@worker
-                                    val client=CenterDuplex(centerGate,::current)
+                                    if(powerOnly)delay(1500)
+                                    if(!current()||(!automatic&&!CenterPanelState.visible(target))||centerGate.hasInbound()||
+                                        CenterPanelState.manualBusy(target))return@worker
+                                    if(explicit||automatic){
+                                        if(!AutoLinks.ringAllowed(applicationContext,target,own.verifiedPeer()))return@worker
+                                        val first=welcome.claim()
+                                        if(automatic&&(!first||CenterPanelState.refusal(target)!=null))return@worker
+                                        probe.covered(SystemClock.elapsedRealtime())
+                                        android.util.Log.i("TabletCenter",if(automatic)"PHONE_AUTO_REQUESTED" else "PHONE_CARD_REQUESTED")
+                                    }else if(CenterPanelState.recent(target)||
+                                        !welcome.consumed()&&AutoLinks.ringAllowed(applicationContext,target,own.verifiedPeer())||
+                                        CenterPanelState.refusal(target)!=null||
+                                        !probe.beginAttempt(SystemClock.elapsedRealtime()))return@worker
+                                    val client=CenterDuplex(centerGate,::current,explicit,automatic){
+                                        CenterPanelState.visible(target)&&!CenterPanelState.recent(target)
+                                    }
                                     CenterPanelState.clients[target]=client
                                     try{
                                         client.run(applicationContext,target,own.verifiedPeer(),parent)
                                     }catch(e:CancellationException){throw e}
                                     catch(e:LyraChannel.ProfileDeclinedException){
-                                        if(sessions[id]===s&&current())CenterPanelState.declined(target,e.status)
+                                        if(sessions[id]===s&&current()&&!centerGate.hasInbound()){
+                                            if(automatic)welcome.declined(e.status,SystemClock.elapsedRealtime())
+                                            CenterPanelState.declined(target,e.status)
+                                        }
                                     }catch(e:Exception){
                                         android.util.Log.i("TabletCenter",when(e){
                                             is LyraChannel.PeerClosedException -> "PHONE_PEER_CLOSED"
@@ -558,18 +732,24 @@ class PeerLinkService : Service() {
                                 s.centerWorker=worker
                                 worker.invokeOnCompletion {
                                     if(s.centerWorker===worker)s.centerWorker=null
-                                    probe.finished()
+                                    if(powerOnly)probe.finished()
                                 }
                                 worker.start()
                             }
                         }
                         override fun syncOverLan()=pc || target.type==2 || target.type==1
-                        override fun wifiCapabilities()=if((pc && s.pin!=null && !s.revoked) ||
+                        override fun wifiCapabilities()=if(pcRadio(false) ||
                             (handheld && !s.revoked && QuickReceive.enabled(applicationContext) &&
                                 (handheldDirect() || (!s.synced.get() && s.pin?.let{AutoLinks.handheldDirect(applicationContext,id,target.type,it)}==true))))
                             PcDirect.capabilities(applicationContext) else 0
+                        override fun directCapabilities():Int {
+                            val link=s.link.get()?:return 0
+                            if(s.revoked||!s.synced.get()||TextSync.channels[id]!==link||link.lanEndpoint()==null)return 0
+                            if(!pcRadio(true)&&!(handheldDirect()&&QuickReceive.enabled(applicationContext)))return 0
+                            return PcDirect.capabilities(applicationContext)
+                        }
                         override fun wlanChannel(local:java.net.InetAddress):Int {
-                            if(s.revoked || (!(pc&&s.pin!=null)&&!handheldDirect()))return 0
+                            if(s.revoked || (!pcRadio(true)&&!handheldDirect()))return 0
                             val wlan=wifi ?: return 0
                             return runCatching {
                                 // Report the interface used by this authenticated LAN peer,
@@ -584,9 +764,21 @@ class PeerLinkService : Service() {
                         }
                         override fun peerLabel() = target.name
                         override fun packageLabel() = this@PeerLinkService.packageName
+                        // The link worker owns these references. Rebind just the
+                        // file receiver on revocation, not the verified parent
+                        // or the independent keyboard invitation.
+                        private var fileEpoch=QuickReceive.epoch()
+                        private var automatic=fileGate(fileEpoch)
+                        private var combined=LyraChannel.Services(automatic,invitation)
                         override fun receiver(): LyraChannel.Receiver? {
                             val parent=s.link.get() ?: return null
                             if(!s.synced.get() || s.revoked || TextSync.channels[id]!==parent)return null
+                            val epoch=QuickReceive.epoch()
+                            if(fileEpoch!==epoch){
+                                fileEpoch=epoch
+                                automatic=fileGate(epoch)
+                                combined=LyraChannel.Services(automatic,invitation)
+                            }
                             val selected=PeerLinks.lanInbox
                             // A pre-armed system keyboard may advertise alongside
                             // the file service. Only its own child can consume it.
@@ -598,29 +790,65 @@ class PeerLinkService : Service() {
                             scope.launch { if (!s.synced.get()) show(message) }
                         }
                         private var clipEnabled = false
+                        private var noticePublished:PhoneTopic?=null
+                        private fun localNotices():PhoneTopic? {
+                            if(target.type!=1)return null
+                            val ch=s.link.get()?:return null
+                            val grant=PeerLinks.phoneNotices.get()?.takeIf{it.owns(ch)}?:return null
+                            if(s.revoked || !s.synced.get() || TextSync.channels[id]!==ch ||
+                                !transferUnlocked(power,lock) || ch.lanEndpoint()==null ||
+                                !grant.live(ch,own.verifiedPeer(),SystemClock.elapsedRealtime())){
+                                PeerLinks.endNotices(grant)
+                                return null
+                            }
+                            return grant
+                        }
                         private var published = false
                         private var keysPublished = false
                         private var handheldFast=false
+                        private var pcFast=false
+                        private var pcCheckAt=0L
                         private var announced: ByteArray? = null
-                        private fun continuousText() = (pc || target.type==2) && s.synced.get() &&
-                            PcTextSync.live(id,s.link.get()) && power.isInteractive && !lock.isDeviceLocked &&
+                        private fun continuousText() = clipboardPeer && !s.revoked && s.synced.get() &&
+                            PcTextSync.live(id,s.link.get()) && transferUnlocked(power,lock) &&
                             s.link.get()?.lanEndpoint()!=null
                         private fun clipboardAvailable():Boolean {
-                            val live=TextSync.live(id,s.link.get())
-                            val watch=remindersAllowed()
-                            s.slot.enable(watch && !live)
+                            val unlocked=transferUnlocked(power,lock)
+                            val live=unlocked && TextSync.live(id,s.link.get())
+                            val watch=remindersAllowed(unlocked)
+                            // Route each publication once, but keep the opted-in slot armed.
+                            // A picker can close between two service updates.
+                            s.slot.enable(watch)
                             return s.synced.get() && (live || watch || continuousText())
                         }
                         private fun announce(on: Boolean,keys:Boolean=false) {
                             clipEnabled = clipboardAvailable()
+                            noticePublished=localNotices()
                             val fast=(pc||on)&&wifiCapabilities()!=0
-                            val centerOn=centerGate.active()
+                            // The phone checks shared_channel while constructing the
+                            // card. Include it on the first certified reconnect, not
+                            // only on a later service change. Requests still require
+                            // full sync, a live parent and the per-device grant.
+                            val boundPhone=target.type==1 && !s.revoked &&
+                                own.verifiedPeer()?.let { full ->
+                                    (s.synced.get() || s.pin==full) &&
+                                        AutoLinks.centerBound(applicationContext,target,full)
+                                }==true
+                            val centerOn=centerGate.active() || boundPhone
                             val outgoing = LyraNetworking.announce(own.installationId,
-                                credential.userId,name,Build.MODEL,own,phoneRelay,on,
-                                PeerLinks.nextStateVersion(this@PeerLinkService),clipEnabled,pc,
-                                if(s.synced.get() && (on||keys)) s.link.get()?.lanEndpoint() else null,keys,fast,centerOn)
+                                credential.userId,name,Build.MODEL,own,phoneRelay,on,PeerLinks.nextStateVersion(this@PeerLinkService),clipEnabled,pc,
+                                if(s.synced.get() && (on||keys)) s.link.get()?.lanEndpoint() else null,keys,fast,centerOn,
+                                noticePublished!=null)
+                            if(boundPhone&&!centerPublished)
+                                android.util.Log.i("TabletCenter","PHONE_CENTER_PUBLISHED")
                             val nextFast=handheld&&fast
-                            s.link.get()!!.send(outgoing)
+                            val parent=s.link.get()!!
+                            parent.send(outgoing)
+                            noticePublished?.announced(parent,own.verifiedPeer(),SystemClock.elapsedRealtime())
+                            if(pc){
+                                pcFast=fast
+                                pcCheckAt=SystemClock.elapsedRealtime()+5000
+                            }
                             if(nextFast!=handheldFast){
                                 val peer=if(target.type==2)"TABLET" else "PHONE"
                                 android.util.Log.i("TabletInbox",peer+(if(nextFast)"_DIRECT_READY" else "_LAN_ONLY"))
@@ -638,16 +866,28 @@ class PeerLinkService : Service() {
                         }
                         override fun updateServices() {
                             if (!s.synced.get()) return
+                            // Sync is acknowledged on the worker; the exact PC binding
+                            // and session are published together on the main thread.
+                            if(pc && (s.revoked || s.link.get()!==TextSync.channels[id]))return
                             ensurePower()
                             val owner=receiver()
                             val live = owner is ExpressInbox.Gate || owner===combined
                             val keys = owner is SynergyProtocol.Invitation || owner===combined
                             val refresh=mobilePresence?.refresh(SystemClock.elapsedRealtime(),live)==true
-                            val changed=handheld && handheldFast!=(live && automatic.directEnabled() && wifiCapabilities()!=0)
+                            val now=SystemClock.elapsedRealtime()
+                            val changed=if(pc && now>=pcCheckAt){
+                                pcCheckAt=now+5000
+                                pcFast!=(wifiCapabilities()!=0)
+                            }else handheld && handheldFast!=(live && automatic.directEnabled() && wifiCapabilities()!=0)
                             if (centerPublished!=centerGate.active() || live != published || keys != keysPublished ||
-                                clipboardAvailable() != clipEnabled || refresh || changed) {
+                                clipboardAvailable() != clipEnabled || refresh || changed || localNotices()!==noticePublished) {
                                 announce(live,keys)
                                 if(refresh)android.util.Log.i("TabletInbox","PRESENCE_REFRESH")
+                            }
+                            noticePublished?.let { grant ->
+                                val ch=s.link.get()
+                                if(ch!=null && grant===localNotices())
+                                    grant.dispatch(ch,own.verifiedPeer(),SystemClock.elapsedRealtime(),ch::send)
                             }
                         }
                         @Volatile private var available = ""
@@ -655,14 +895,19 @@ class PeerLinkService : Service() {
                             "设备证书和同步回执已验证，正在后台保持连接。" +
                                 if(available.isEmpty()) "" else if(pc) "\n电脑公布的服务："+available+"（不等于已开启）" else "\n"+available
                         override fun received(message: ByteArray) {
-                            if (message.firstOrNull()?.toInt() == 1 && s.synced.get() && clipEnabled) {
+                            if (message.firstOrNull()?.toInt() == 1 && s.synced.get()) {
                                 try {
-                                    if(TextSync.live(id,s.link.get()))TextSync.accept(id,s.link.get(),message)
-                                    else {
-                                        if(continuousText())PcTextSync.offer(id,s.link.get(),message)
-                                        if(remindersAllowed())s.slot.observe(message,SystemClock.elapsedRealtime())
-                                        else s.slot.enable(false)
+                                    val arrival=if(clipEnabled)PcTextSync.arrival(id,s.link.get()) else null
+                                    val grant=localNotices()
+                                    if(grant!=null&&grant===noticePublished){
+                                        grant.receive(s.link.get(),own.verifiedPeer(),own.installationId,
+                                            message,SystemClock.elapsedRealtime())
                                     }
+                                    if(!clipEnabled)return
+                                    if(arrival!=null&&continuousText())PcTextSync.offer(applicationContext,id,s.link.get(),message,arrival)
+                                    val unlocked=transferUnlocked(power,lock)
+                                    TextSync.dispatch(id,s.link.get(),s.slot,message,
+                                        unlocked && !s.revoked,remindersAllowed(unlocked))
                                 } finally { message.fill(0) }
                                 return
                             }
@@ -670,8 +915,21 @@ class PeerLinkService : Service() {
                             val reply = LyraNetworking.respondToSync(message,target.type,
                                 own.verifiedPeer(),credential.userId,announced)
                             if(mobilePresence!=null){
+                                val previous=mobilePresence.centerRestartedAfter()
                                 val caps=LyraNetworking.shareCapabilities(message,target.type,own.verifiedPeer(),
                                     credential.userId,mobilePresence,SystemClock.elapsedRealtime())
+                                val withdrawn=mobilePresence.centerRestartedAfter()
+                                if(target.type==1&&withdrawn>=0&&withdrawn!=previous)scope.launch {
+                                    if(sessions[id]===s&&!s.revoked&&mobilePresence.centerAvailable()&&
+                                        mobilePresence.centerRestartedAfter()==withdrawn&&centerGate.active()&&
+                                        !centerGate.hasInbound()&&s.centerWorker?.isActive!=true&&
+                                        !CenterPanelState.manualBusy(target)&&CenterPanelState.refusal(target)==1&&
+                                        AutoLinks.ringAllowed(applicationContext,target,own.verifiedPeer())&&
+                                        welcome.restarted(withdrawn,SystemClock.elapsedRealtime())){
+                                        CenterPanelState.clearRefusal(target)
+                                        android.util.Log.i("TabletCenter","PHONE_SERVICE_RESTORED")
+                                    }
+                                }
                                 if(caps.isNotEmpty()&&caps!=available){
                                     available=caps
                                     if(target.type==1)android.util.Log.i("TabletInbox",when{
@@ -700,9 +958,30 @@ class PeerLinkService : Service() {
                                 scope.launch {
                                     if (sessions[id] === s && !s.revoked && PeerLinks.states[id]?.active == true) {
                                         PeerLinks.verified(target,own.verifiedPeer())
-                                        TextSync.channels[id] = s.link.get()!!
                                         AutoLinks.remember(this@PeerLinkService,target,own.verifiedPeer())
-                                        s.wantsReminders=(pc||target.type==2) && AutoLinks.fileReminders(this@PeerLinkService,id,
+                                        TextSync.channels[id] = s.link.get()!!
+                                        reconnectPolicy.connected(target.type.toString()+":"+own.verifiedPeer())
+                                        android.util.Log.i("TabletLink",when(target.type){
+                                            1->"PHONE_SYNCED";2->"TABLET_SYNCED";else->"COMPUTER_SYNCED"
+                                        })
+                                        // The action belongs to this exact authenticated parent.
+                                        // A tap opens one duplex child, never a sound request.
+                                        if(target.type==1)CenterPanelState.reconnect[target]={
+                                            when{
+                                                sessions[id]!==s||s.revoked||!centerGate.active()||
+                                                    !AutoLinks.ringAllowed(applicationContext,target,own.verifiedPeer()) -> "请先同步并允许这台手机查找平板"
+                                                mobilePresence?.centerAvailable()!=true -> "手机的设备中心服务暂未上线"
+                                                centerGate.hasInbound() -> "手机已建立连接，请重新打开平板卡片"
+                                                s.centerWorker?.isActive==true||CenterPanelState.manualBusy(target) -> "正在同步，请稍候"
+                                                SystemClock.elapsedRealtime()<nextManualCard -> "请求已发出，请间隔 10 秒后再试"
+                                                else -> {
+                                                    nextManualCard=SystemClock.elapsedRealtime()+10000
+                                                    ensurePower(true)
+                                                    ""
+                                                }
+                                            }
+                                        }
+                                        s.wantsReminders=clipboardPeer && AutoLinks.fileReminders(this@PeerLinkService,id,
                                             target.type.toString()+":"+own.verifiedPeer())
                                         s.actions=pc&&AutoLinks.showPcActions(this@PeerLinkService,id,own.verifiedPeer())
                                         misses = 0
@@ -725,7 +1004,7 @@ class PeerLinkService : Service() {
             val start = SystemClock.elapsedRealtime()
             while (!task.isCompleted) {
                 delay(250)
-                if(sessions[id]===s)PcTextSync.tick(this@PeerLinkService,target)
+                if(sessions[id]===s && s.synced.get() && !s.revoked)PcTextSync.tick(applicationContext,target)
                 if(sessions[id]===s && !s.revoked && s.wantsReminders){
                     val ch=s.link.get()
                     val item=s.slot.peek(SystemClock.elapsedRealtime())
@@ -754,8 +1033,16 @@ class PeerLinkService : Service() {
                 else -> "连接中断，请检查 WLAN 和互联开关。"
             }
             if (!s.synced.get()) reason += "\n上一步：" + status
+            if(target.type==2 && !s.revoked && s.pin!=null && !s.synced.get())
+                android.util.Log.i("TabletLink",when(e){
+                    is GeneralSecurityException -> "TABLET_SYNC_VERIFY_FAILED"
+                    is LyraChannel.PeerClosedException -> "TABLET_SYNC_PEER_CLOSED"
+                    is IllegalArgumentException -> "TABLET_SYNC_FORMAT_FAILED"
+                    else -> "TABLET_SYNC_INTERRUPTED"
+                })
         } finally {
             s.centerWorker?.cancel()
+            PeerLinks.phoneNotices.get()?.takeIf{it.owns(s.link.get())}?.let{PeerLinks.endNotices(it)}
             s.slot.enable(false)
             if(sessions[id]===s)PeerLinks.reminders.remove(id)
             s.link.get()?.let { if (TextSync.channels.remove(id,it)) {
@@ -769,12 +1056,18 @@ class PeerLinkService : Service() {
                 if (PeerLinks.states[id]?.active == true)
                     PeerLinks.states[id] = PeerLinks.View(target,reason,active=false)
                 refresh()
-                plan(if(s.synced.get()) 850L else minOf(120000L,4000L shl minOf(misses++,5)))
+                val binding=AutoLinks.automatic(this@PeerLinkService)[id]
+                if(s.pin==null||binding==target.type.toString()+":"+s.pin)
+                    reconnectPolicy.disconnected(binding,s.synced.get(),SystemClock.elapsedRealtime())
+                plan(150)
             }
         }
     }
 
     override fun onDestroy() {
+        destroying=true
+        PhoneNoticeWatch.stop()
+        PeerLinks.phoneNotices.get()?.let{PeerLinks.endNotices(it)}
         PhoneRelayWatch.stop()
         GlobalKeyboard.stop()
         GlobalKeyboard.refresh=null
@@ -783,11 +1076,12 @@ class PeerLinkService : Service() {
         QuickReceive.cancel()
         PcTextSync.changed=null
         PcTextSync.stop()
-        FindPad.stop()
+        FindPad.shutdown()
         unregisterReceiver(powerMonitor)
         unregisterReceiver(screenOff)
         PeerLinks.onVisible = null
         PeerLinks.setActions=null
+        PeerLinks.reminderSlot=null
         PeerLinks.setReminders=null
         PeerLinks.reminders.clear()
         fileNotices.update(this)

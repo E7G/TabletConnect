@@ -1,7 +1,6 @@
 // TabletConnect contributors, 2026: adapted for the standalone public edition. See NOTICE.md.
 package local.tabletshare
 
-import android.app.KeyguardManager
 import android.content.*
 import android.database.Cursor
 import android.database.MatrixCursor
@@ -26,8 +25,7 @@ class PasteImageProvider : ContentProvider() {
         private val handler=Handler(Looper.getMainLooper())
         @Volatile private var current:Published?=null
 
-        private fun unlocked(c:Context)=c.getSystemService(PowerManager::class.java).isInteractive&&
-            !c.getSystemService(KeyguardManager::class.java).isDeviceLocked
+        private fun unlocked(c:Context)=c.transferUnlocked()
 
         // Called off the UI thread, on a private staged file after the final
         // authenticated chunk. Normalize pixels and discard the remote metadata.

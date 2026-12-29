@@ -31,29 +31,13 @@ private data class DeviceCard(
 )
 
 @Composable private fun DeviceMark(type:Int,online:Boolean) {
-    val ink=if(online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-    Box(Modifier.size(42.dp).background(ink.copy(alpha=.11f),CircleShape),contentAlignment=Alignment.Center) {
-        Canvas(Modifier.size(26.dp)){
-            val u=size.width/26f
-            fun lineAt(x:Float,end:Float,y:Float){
-                drawLine(ink,Offset(u*x,u*y),Offset(u*end,u*y),1.6f*u,StrokeCap.Round)
-            }
-            if(type==4 || type==14 || type==21){
-                drawRoundRect(ink,Offset(3*u,4.5f*u),Size(20*u,14*u),CornerRadius(2*u),style=Stroke(1.6f*u))
-                lineAt(1.5f,24.5f,21.5f)
-            }else{
-                val left=if(type==1)6.5f else 4f
-                drawRoundRect(ink,Offset(left*u,2*u),Size((26-2*left)*u,22*u),CornerRadius(3*u),style=Stroke(1.6f*u))
-                lineAt(11f,15f,20.8f)
-            }
-        }
-    }
+    DeviceArt(type,Modifier.width(62.dp).height(56.dp).graphicsLayer{alpha=if(online)1f else .52f})
 }
 
 @Composable internal fun DeviceCards(
     devices:List<LanDiscovery.Target>,waiting:Map<String,String>,
     relay:(LanDiscovery.Target,String?)->Unit,
-    open:(LanDiscovery.Target)->Unit, connect:(LanDiscovery.Target)->Unit, receive:(PcReceiveChoice)->Unit, send:()->Unit
+    open:(LanDiscovery.Target,HubPage)->Unit, connect:(LanDiscovery.Target)->Unit, receive:(PcReceiveChoice)->Unit
 ) {
     val context=LocalContext.current
     val saved=AutoLinks.entries(context)
@@ -117,7 +101,7 @@ private data class DeviceCard(
     }else if(manage!=null)LaunchedEffect(manage){manage=null}
     val dark=isSystemInDarkTheme()
     BoxWithConstraints(Modifier.fillMaxWidth().padding(top=12.dp,bottom=8.dp)){
-        val columns=if(maxWidth>=584.dp && LocalDensity.current.fontScale<=1.25f)2 else 1
+        val columns=HubLayout.columns(maxWidth.value,LocalDensity.current.fontScale,sorted.size)
         Column(verticalArrangement=Arrangement.spacedBy(10.dp)){
             sorted.chunked(columns).forEach { row ->
                 Row(Modifier.fillMaxWidth().height(IntrinsicSize.Min),horizontalArrangement=Arrangement.spacedBy(10.dp)){
@@ -125,16 +109,16 @@ private data class DeviceCard(
                         val peer=card.target
                         val pc=if(peer!=null && card.online)PcReceiveChoice.forPeer(peer) else null
                         val shape=RoundedCornerShape(22.dp)
-                        val details:()->Unit={if(peer==null)manage=card.id else open(peer)}
+                        val details:()->Unit={if(peer==null)manage=card.id else open(peer,HubPage.HOME)}
                         Column(Modifier.weight(1f).fillMaxHeight().clip(shape)
-                            .background(if(dark)Color(0xff182336) else Color.White.copy(alpha=.86f))
+                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
                             .clickable(enabled=card.type in listOf(1,2,4,14,21),onClickLabel="设备详情",onClick=details)
                             .padding(14.dp)){
                             Row(verticalAlignment=Alignment.CenterVertically) {
                                 DeviceMark(card.type,card.online)
                                 Spacer(Modifier.width(10.dp))
                                 Column(Modifier.weight(1f)) {
-                                    Text(card.kind+" · "+card.label, color=deviceTextColor(), maxLines=1,overflow=TextOverflow.Ellipsis,
+                                    Text(card.label, color=deviceTextColor(), maxLines=1,overflow=TextOverflow.Ellipsis,
                                         fontSize=16.sp,fontWeight=FontWeight.Medium)
                                     Row(verticalAlignment=Alignment.CenterVertically) {
                                         if(card.online) {
@@ -142,7 +126,7 @@ private data class DeviceCard(
                                             Spacer(Modifier.width(6.dp))
                                         }
                                         val charge=if(card.online&&peer!=null)CenterPanelState.power(peer) else null
-                                        Text(if(card.pending)"文件待确认" else charge?.label?:card.status,
+                                        Text(if(card.pending)"文件待确认" else charge?.label?:card.kind+" · "+card.status,
                                             color=deviceTextColor(if(card.online) MaterialTheme.colorScheme.primary
                                                 else MaterialTheme.colorScheme.onSurfaceVariant),
                                             fontSize=13.sp)
@@ -161,53 +145,62 @@ private data class DeviceCard(
                                     }
                                 }){Text(if(hint.item.imageCode>=0)"查看剪贴板图片" else "查看剪贴板文件 · "+hint.item.files+" 个")}
                             }
-                            Spacer(Modifier.height(10.dp))
-                            Row(horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                                if(pc!=null){
-                                    Button(modifier=Modifier.weight(1f),contentPadding=PaddingValues(horizontal=6.dp),
-                                        onClick={TransferActivity.forPeer(context,pc.peer)}){Text("发送到电脑")}
-                                    val automatic=QuickReceive.pcAuto(context,pc.peer)
-                                    FilledTonalButton(modifier=Modifier.weight(1f),contentPadding=PaddingValues(horizontal=6.dp),
-                                        enabled=QuickReceive.cancelAction==null,
-                                        onClick={receive(pc)}){Text(if(automatic)"收件方式" else "直连接收")}
-                                }else if(peer==null) {
-                                    val binding=card.saved
-                                    if(auto && binding!=null && AutoLinks.paused(context,card.id,binding)){
-                                        FilledTonalButton(onClick={
-                                            if(context.needsLan())android.widget.Toast.makeText(context,"请先在设置中允许局域网访问",android.widget.Toast.LENGTH_SHORT).show()
-                                            else AutoLinks.setPaused(context,card.id,binding,false)
-                                        }){Text("恢复连接")}
-                                    }else TextButton(onClick=details){Text("管理设备")}
-                                }else if(card.type in listOf(1,2,4,14,21)) {
-                                    val busy=PeerLinks.states[peer.id]?.active==true
-                                    if(!busy) FilledTonalButton(onClick={connect(peer)}){
-                                        Text(if(saved[peer.id]!=null)"重新连接" else "连接")
-                                    } else TextButton(onClick=details){Text(if(card.online)"设备详情" else "连接中…")}
-                                    if(card.online && PeerLinks.shareRoute(peer)!=null)
-                                        FilledTonalButton(onClick={TransferActivity.forPeer(context,peer)}){Text("发文件")}
-                                    else if(card.type==1 && !busy)TextButton(onClick=send){Text("发文件")}
+                            Spacer(Modifier.height(12.dp))
+                            val route=if(peer!=null&&card.online)PeerLinks.shareRoute(peer) else null
+                            if(route!=null&&peer!=null&&card.type in listOf(1,2,4,14,21)){
+                                val watching=card.type==1&&PhoneRelayWatch.active(route.token())
+                                val actions=buildList<Pair<String,()->Unit>>{
+                                    if(card.type==1||card.type==2){
+                                        if(card.type==2||mediaAvailable(context))
+                                            add("妙享桌面" to {openPeerDesktop(context,peer,route)})
+                                        if(card.type==1)add((if(watching)"返回接力" else "应用接力") to {relay(peer,route.token())})
+                                    }else{
+                                        add((if(PeerLinks.request(peer)!=null)"键鼠请求" else "键鼠共享") to {open(peer,HubPage.KEYS)})
+                                    }
+                                    add("发文件" to {if(PeerLinks.shareRoute(peer)===route)TransferActivity.forPeer(context,peer)})
+                                    if(pc!=null&&QuickReceive.cancelAction==null)
+                                        add((if(QuickReceive.pcAuto(context,pc.peer))"收件方式" else "直连接收") to {if(pc.current())receive(pc)})
                                 }
-                            }
-                            if(peer==null && card.type==1 && card.saved!=null &&
-                                AutoLinks.automatic(context)[card.id]==card.saved){
-                                FilledTonalButton(modifier=Modifier.fillMaxWidth(),onClick={savedPhone=card}){
-                                    Text("应用接力")
+                                Row(horizontalArrangement=Arrangement.spacedBy(6.dp)){
+                                    actions.forEachIndexed{index,(label,tap)->
+                                        Surface(onClick={if(PeerLinks.shareRoute(peer)===route)tap()},
+                                            modifier=Modifier.weight(1f).heightIn(min=48.dp),
+                                            shape=RoundedCornerShape(16.dp),
+                                            color=if(index==0)MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.primary.copy(.10f),
+                                            contentColor=if(index==0)MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary){
+                                            Box(contentAlignment=Alignment.Center){
+                                                Text(label,fontSize=14.sp,lineHeight=18.sp,fontWeight=FontWeight.Medium,
+                                                    textAlign=androidx.compose.ui.text.style.TextAlign.Center)
+                                            }
+                                        }
+                                    }
                                 }
-                            }else if(peer!=null && card.type==1){
-                                val token=PeerLinks.shareRoute(peer)?.token()
-                                val watching=PhoneRelayWatch.active(token)
+                                if(watching)TextButton(onClick={PhoneRelayWatch.stopFor(route.token())}){Text("停止等待")}
+                            }else{
                                 Row(horizontalArrangement=Arrangement.spacedBy(8.dp)){
-                                    FilledTonalButton(
-                                        modifier=Modifier.weight(1f),
-                                        enabled=token!=null || PeerLinks.states[peer.id]?.active!=true,
-                                        onClick={relay(peer,token)}
-                                    ){Text(if(watching)"返回接力" else if(token!=null)"应用接力" else "连接后接力")}
-                                    if(watching)TextButton(onClick={PhoneRelayWatch.stopFor(token)}){Text("停止等待")}
+                                    if(peer==null){
+                                        val binding=card.saved
+                                        if(auto&&binding!=null&&AutoLinks.paused(context,card.id,binding)){
+                                            FilledTonalButton(onClick={
+                                                if(context.needsLan())android.widget.Toast.makeText(context,"请先在设置中允许局域网访问",android.widget.Toast.LENGTH_SHORT).show()
+                                                else AutoLinks.setPaused(context,card.id,binding,false)
+                                            }){Text("恢复连接")}
+                                        }else TextButton(onClick=details){Text("管理设备")}
+                                        if(card.type==1&&binding!=null&&AutoLinks.automatic(context)[card.id]==binding)
+                                            FilledTonalButton(onClick={savedPhone=card}){Text("应用接力")}
+                                    }else if(card.type in listOf(1,2,4,14,21)){
+                                        if(PeerLinks.states[peer.id]?.active==true)
+                                            TextButton(onClick=details){Text(if(card.online)"设备详情" else "连接中…")}
+                                        else{
+                                            FilledTonalButton(onClick={connect(peer)}){Text(if(saved[peer.id]!=null)"重新连接" else "连接")}
+                                            if(card.type==1)TextButton(onClick={relay(peer,null)}){Text("连接后接力")}
+                                        }
+                                    }
                                 }
                             }
                         }
                     } }
-                    if(row.size<columns)Spacer(Modifier.weight(1f))
+                    repeat(columns-row.size){Spacer(Modifier.weight(1f))}
                 }
             }
         }

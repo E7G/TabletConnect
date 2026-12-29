@@ -49,7 +49,7 @@ class ConnectTile : TileService() {
             if (channel.lanEndpoint()==null) continue
             live++
             if (PeerLinks.reminders[peer.id]?.channel === channel) files=true
-            if (PcTextSync.current?.channel === channel) text=true
+            if (PcTextSync.current?.members?.get(peer.id)?.let { it.ready && it.channel===channel }==true) text=true
         }
         val saved=AutoLinks.automatic(this).isNotEmpty()
         return (live>0) to CenterTileStatus.subtitle(false,live,connecting,saved,files,text)

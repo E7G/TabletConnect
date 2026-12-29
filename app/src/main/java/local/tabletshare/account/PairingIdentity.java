@@ -9,10 +9,11 @@ import java.security.*;
 import java.security.cert.*;
 import java.util.*;
 import org.json.JSONObject;
-import local.tabletshare.lyra.LyraAccountAuth;
+import local.tabletshare.lyra.LyraSender;
 
 /** A validated account certificate and a non-exportable Keystore signing handle. */
-public final class PairingIdentity implements LyraAccountAuth.Identity {
+public final class PairingIdentity implements LyraSender.Identity {
+ @Override public String discoveryId(){return discoveryId;}
  public final String installationId,discoveryId;
  private final String userId,expectedPeer;
  private final int expectedType;

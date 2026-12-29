@@ -29,6 +29,8 @@ final class ProtectedAvc implements AutoCloseable {
         this.sink=sink;
         this.key=new byte[0];
         this.pcDirect=true;
+        ahead=new byte[128][];
+        arrived=new long[ahead.length];
     }
     private byte[] pending = new byte[65536];
     private int size, expected, pid = -1, continuity = -1, sequence = -1;
@@ -37,15 +39,87 @@ final class ProtectedAvc implements AutoCloseable {
     private static final int LIMIT = 4 * 1024 * 1024;
     // An in-order stream goes straight into the PES assembler. Buffer only
     // TS payloads that have jumped over a packet, per screen.
-    private static final int WINDOW=16;
     static final long HOLD_NS=20_000_000L;
-    private final byte[][] ahead=new byte[WINDOW][];
-    private final long[] arrived=new long[WINDOW];
+    private byte[][] ahead;
+    private long[] arrived;
+    private boolean[] pictureEnds;
+    private int markedLarge,unmarkedLarge;
+    // Only the desktop's negotiated MPT packetizer puts M on the
+    // last RTP fragment of a TS access unit. Plain MP2T does not.
+    void mptBoundaries(){
+        if(!pcDirect||closed||feedback!=null||sequence>=0||pictureEnds!=null)throw new IllegalStateException();
+        pictureEnds=new boolean[ahead.length];
+    }
+    private void endPicture(boolean marked)throws Exception{
+        // A zero PES length is emitted on 16-bit length overflow.
+        // Never override an explicit length or commit a short fragment.
+        if(marked&&expected==0&&size>=65536+6){
+            markedLarge++;
+            finish();
+        }
+    }
+    private int bufferedBytes;
+    private long burstSince;
+    private boolean burst;
+    private int cursor=-1;
+    private int rtpGaps,tsGaps;
+    private int missing,maxRun,malformed,foreign,late;
+    String takePacketStats(){
+        String s="_D"+missing+"_G"+maxRun+"_X"+malformed+"_V"+foreign+"_A"+late;
+        if(pictureEnds!=null)s+="_M"+markedLarge+"_W"+unmarkedLarge;
+        markedLarge=unmarkedLarge=0;
+        missing=maxRun=malformed=foreign=late=0;
+        return s;
+    }
+    private void gap(int delta)throws Exception{
+        rtpGaps++;
+        missing+=delta-1;
+        maxRun=Math.max(maxRun,delta-1);
+        loss();
+    }
+    private boolean malformed(){malformed++;return false;}
+    interface Feedback {void send(byte[] report);}
+    private Feedback feedback;
+    private int localSource;
+    private long requestAt;
+    private int requested=-1, sentReports, recovered;
+    void feedback(int receiver, Feedback handler){
+        if(!pcDirect||closed||sequence>=0||feedback!=null||pictureEnds!=null||handler==null)throw new IllegalStateException();
+        localSource=receiver;feedback=handler;
+        // PC IDR loss can span 149-212 packets. Only widen the ring if
+        // this session actually negotiated a feedback endpoint.
+        ahead=new byte[512][];
+        arrived=new long[ahead.length];
+    }
+    private void ask(int distance,long now){
+        if(feedback==null||distance<2||now<requestAt)return;
+        // Sweep the contiguous hole with paced PID/BLP groups. Retrying
+        // the same first 17 forever starves the tail of a large IDR.
+        int offset=cursor<0?1:(cursor-sequence)&65535;
+        if(offset==0||offset>=distance)offset=1;
+        int count=Math.min(distance-offset,17);
+        int first=(sequence+offset)&65535;
+        byte[] report=java.nio.ByteBuffer.allocate(16).putShort((short)0x81cd)
+            .putShort((short)3).putInt(localSource).putInt((int)ssrc)
+            .putShort((short)first).putShort((short)((1<<(count-1))-1)).array();
+        feedback.send(report);
+        requested=first;
+        cursor=(first+count)&65535;
+        requestAt=now+(distance>18?6_000_000L:12_000_000L);
+        sentReports++;
+    }
+    String takeGaps(){
+        String counts="_R"+rtpGaps+"_T"+tsGaps+"_N"+sentReports+"_F"+recovered;
+        rtpGaps=tsGaps=sentReports=recovered=0;
+        return counts;
+    }
     private int queued;
 
     ProtectedAvc(byte[] material, Output sink) {
         if (material.length < 32) throw new IllegalArgumentException();
         this.pcDirect=false;
+        ahead=new byte[16][];
+        arrived=new long[ahead.length];
         this.key = Arrays.copyOf(material, 16);
         this.sink = sink;
     }
@@ -65,11 +139,12 @@ final class ProtectedAvc implements AutoCloseable {
         // Never finish a PES or release a reordered packet from the old
         // resolution into the replacement codec. Retain the pinned SSRC.
         reset();
+        if(pictureEnds!=null)Arrays.fill(pictureEnds,false);
         for(int i=0;i<ahead.length;i++){
             if(ahead[i]!=null)Arrays.fill(ahead[i],(byte)0);
             ahead[i]=null;arrived[i]=0;
         }
-        queued=0;sequence=-1;pid=-1;
+        queued=bufferedBytes=0;sequence=-1;pid=-1;requested=cursor=-1;requestAt=0;burst=false;
     }
 
     private void loss() throws Exception {
@@ -82,41 +157,52 @@ final class ProtectedAvc implements AutoCloseable {
     }
 
     boolean packet(byte[] b, int length,long now) throws Exception {
-        if (closed || length < 12 || length > 65507 || length > b.length || (b[0] & 192) != 128) return false;
+        if (closed || length < 12 || length > 65507 || length > b.length || (b[0] & 192) != 128) return malformed();
         int p = 12 + 4 * (b[0] & 15);
         if ((b[0] & 16) != 0) {
-            if (p + 4 > length) return false;
+            if (p + 4 > length) return malformed();
             p += 4 + 4 * word(b,p+2);
         }
         if ((b[0] & 32) != 0) {
             int n = b[length-1] & 255;
-            if (n == 0) return false;
+            if (n == 0) return malformed();
             length -= n;
         }
-        if (p >= length || (length-p)%188 != 0 || b[p] != 0x47) return false;
+        if (p >= length || (length-p)%188 != 0 || b[p] != 0x47) return malformed();
         long stream = ((long)word(b,8) << 16) | word(b,10);
-        if (ssrc != -1 && stream != ssrc) return false;
+        if (ssrc != -1 && stream != ssrc) {foreign++;return false;}
         ssrc = stream;
+        boolean marked=pictureEnds!=null&&(b[1]&255)==(128|33);
         int seq = word(b,2);
+        if(seq==requested){recovered++;requested=-1;}
         if (sequence >= 0) {
             int delta = (seq-sequence) & 65535;
-            if (delta == 0 || delta >= 32768) return false;
-            while(delta>WINDOW && queued>0){
+            if (delta == 0 || delta >= 32768) {late++;return false;}
+            while(delta>ahead.length && queued>0){
                 drainAhead(now,true);
                 delta=(seq-sequence)&65535;
             }
-            if(delta>WINDOW)loss();
+            if(delta>ahead.length)gap(delta);
             else if(delta>1){
-                int slot=seq&(WINDOW-1);
-                if(ahead[slot]!=null)return false;
+                int slot=seq&(ahead.length-1);
+                if(ahead[slot]!=null){late++;return false;}
+                if(bufferedBytes>LIMIT-(length-p))throw new IOException("视频重排缓冲已满");
                 ahead[slot]=Arrays.copyOfRange(b,p,length);
+                if(pictureEnds!=null)pictureEnds[slot]=marked;
+                bufferedBytes+=length-p;
                 arrived[slot]=now;
                 queued++;
+                if(queued==1){
+                    cursor=-1;
+                    if(feedback!=null&&delta>18){burst=true;burstSince=now;}
+                    ask(delta,now);
+                }
                 return true;
             }
         }
         sequence=seq;
         for(;p<length;p+=188)transport(b,p);
+        endPicture(marked);
         drainAhead(now,false);
         return true;
     }
@@ -128,22 +214,35 @@ final class ProtectedAvc implements AutoCloseable {
     private void drainAhead(long now,boolean force)throws Exception{
         while(queued!=0){
             int delta=1;
-            while(delta<=WINDOW && ahead[(sequence+delta)&(WINDOW-1)]==null)delta++;
-            if(delta>WINDOW)throw new IOException("视频排序状态不一致");
+            while(delta<=ahead.length && ahead[(sequence+delta)&(ahead.length-1)]==null)delta++;
+            if(delta>ahead.length)throw new IOException("视频排序状态不一致");
             if(delta>1){
+                // Absolute deadline: partial repairs cannot extend the hold.
+                if(feedback!=null&&delta>18&&!burst){
+                    burst=true;
+                    burstSince=arrived[(sequence+delta)&(ahead.length-1)];
+                }
                 boolean expired=force;
-                for(int i=0;!expired&&i<WINDOW;i++)
-                    expired=ahead[i]!=null && now-arrived[i]>=HOLD_NS;
-                if(!expired)return;
-                loss();
+                long hold=feedback==null?HOLD_NS:(burst?160_000_000L:50_000_000L);
+                if(burst&&now-burstSince>=hold)expired=true;
+                for(int i=0;!expired&&i<ahead.length;i++)
+                    expired=ahead[i]!=null && now-arrived[i]>=hold;
+                if(!expired){ask(delta,now);return;}
+                gap(delta);
             }
             force=false;
             sequence=(sequence+delta)&65535;
-            int slot=sequence&(WINDOW-1);
+            int slot=sequence&(ahead.length-1);
             byte[] payload=ahead[slot];
             ahead[slot]=null;queued--;
+            bufferedBytes-=payload.length;
+            if(queued==0||delta>1)burst=false;
             try{
                 for(int i=0;i<payload.length;i+=188)transport(payload,i);
+                if(pictureEnds!=null){
+                    endPicture(pictureEnds[slot]);
+                    pictureEnds[slot]=false;
+                }
             }finally{Arrays.fill(payload,(byte)0);}
         }
     }
@@ -162,11 +261,14 @@ final class ProtectedAvc implements AutoCloseable {
         int counter = f&15;
         if (continuity >= 0) {
             if (counter == continuity) return;
-            if (counter != ((continuity+1)&15)) loss();
+            if (counter != ((continuity+1)&15)) {tsGaps++;loss();}
         }
         if (start) {
             if (size != 0) {
-                if (expected == 0) finish();
+                if (expected == 0) {
+                    if(pictureEnds!=null&&size>=65536+6)unmarkedLarge++;
+                    finish();
+                }
                 else loss();
             }
             if (end-i < 6 || b[i]!=0 || b[i+1]!=0 || b[i+2]!=1 || (b[i+3]&240)!=224) return;
@@ -228,7 +330,7 @@ final class ProtectedAvc implements AutoCloseable {
         Arrays.fill(key,(byte)0);
         Arrays.fill(pending,(byte)0);
         for(byte[] b:ahead)if(b!=null)Arrays.fill(b,(byte)0);
-        Arrays.fill(ahead,null);queued=0;
+        Arrays.fill(ahead,null);queued=bufferedBytes=0;
         reset();
     }
 }

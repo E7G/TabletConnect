@@ -7,6 +7,24 @@ import java.util.*;
 /** Only the inbox worker touches these rows. A row is private to the receiver
  * until every stream and the authenticated completion have been checked. */
 public final class PendingBatch<R> implements AutoCloseable {
+    /** A provider can commit before its IPC reply is lost. Only a positive
+     * observation of every exact row can turn that failure into success. */
+    public enum State { PENDING, PUBLISHED, UNKNOWN }
+    public static final class PublicationUnknown extends IOException {
+        public static final String MESSAGE="保存结果待确认，请先查看 Download，避免重复接收";
+        PublicationUnknown(Exception cause){super(MESSAGE,cause);}
+    }
+    public interface Publication<T> {
+        State state(T row);
+        void deleteIfPending(T row);
+        default void discard(T row){
+            if(state(row)==State.PENDING)deleteIfPending(row);
+        }
+        default void reconcile(List<T> rows,Exception failure)throws PublicationUnknown {
+            if(rows.isEmpty())throw new PublicationUnknown(failure);
+            for(T row:rows)if(state(row)!=State.PUBLISHED)throw new PublicationUnknown(failure);
+        }
+    }
     public interface Store<R> {
         void checkGrant();
         /** Bytes available on the destination volume, negative for unavailable. */
@@ -16,6 +34,8 @@ public final class PendingBatch<R> implements AutoCloseable {
         OutputStream write(R row) throws IOException;
         InputStream read(R row) throws IOException;
         void publish(List<R> rows) throws IOException;
+        // Optional in-memory UI association only. Never do provider I/O here.
+        default void rememberPublished(R row,TransferProof proof) {}
         void discard(R row) throws IOException;
     }
     private static final long RESERVE = 16L << 20;
@@ -74,12 +94,16 @@ public final class PendingBatch<R> implements AutoCloseable {
                 proof.checkDigest(hashes.get(entry));
                 complete+=proof.size;
                 order.add(row);
-                proofs.add(proof);
+                proofs.add(entry.readback(proof));
             }
         }
         check();
         store.publish(Collections.unmodifiableList(order));
         committed=true;
+        for(int i=0;i<order.size();i++){
+            try{store.rememberPublished(order.get(i),proofs.get(i));}
+            catch(RuntimeException ignored){/* publication has already succeeded */}
+        }
         return Collections.unmodifiableList(proofs);
     }
     @Override public void close(){

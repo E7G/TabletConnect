@@ -34,6 +34,7 @@ internal class PcFileInvite(val peer:String,val items:List<ExpressInbox.Entry>,v
                 Text("来自电脑 · \u2068"+invite.peer+"\u2069",color=deviceTextColor(),maxLines=2,
                     overflow=androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 Text("共 "+invite.bytes+" 字节 · 逐个校验后保存到 Download。30 秒未确认将拒绝。")
+                if(invite.items.any { it.renamed() })Text("同名文件已自动编号，以下为保存时使用的名称。")
                 LazyColumn(Modifier.weight(1f,fill=false).heightIn(max=300.dp),
                     verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     itemsIndexed(invite.items) { i, file ->
@@ -57,7 +58,7 @@ internal class PcFileInvite(val peer:String,val items:List<ExpressInbox.Entry>,v
 @Composable internal fun LanFileOffer(selection:PcReceiveChoice, directMode:Boolean=false, finish:(String,List<TransferProof>)->Unit){
     val context=LocalContext.current.applicationContext
     val peer=selection.peer
-    val alive=remember(peer){AtomicBoolean(true)}
+    val visit=remember(selection,directMode){QuickReceive.visit()}
     val claimed=remember(peer){AtomicReference<ExpressInbox?>()}
     var status by remember(peer){mutableStateOf("正在开启局域网接收…")}
     var offer by remember(peer){mutableStateOf<PcFileInvite?>(null)}
@@ -67,10 +68,10 @@ internal class PcFileInvite(val peer:String,val items:List<ExpressInbox.Entry>,v
     var editing by remember(selection){mutableStateOf(false)}
     var code by remember(selection){mutableStateOf("")}
     var locked by remember(selection){mutableStateOf(false)}
-    LifecycleResumeEffect(peer){
-        onPauseOrDispose { alive.set(false) }
+    LifecycleResumeEffect(visit){
+        onPauseOrDispose { visit.stop() }
     }
-    LaunchedEffect(peer){
+    LaunchedEffect(visit){
         val parent=selection.channel
         if(!selection.current()||parent.lanEndpoint()==null||PeerLinks.lanInbox!=null||PeerLinks.synergy!=null||PeerLinks.receiving||TextSync.current!=null){
             finish("需要已验证的局域网电脑，请先停止键鼠等待或其他接收",emptyList())
@@ -99,9 +100,10 @@ internal class PcFileInvite(val peer:String,val items:List<ExpressInbox.Entry>,v
                 if(directMode)status("电脑未发出直连邀请，可重新发送")
                 else super.noOffer()
             }
-            override fun active()=alive.get() && owner.isActive && (!directMode || PcDirect.permitted(context)) &&
+            override fun active()=visit.live() && owner.isActive && (!directMode || PcDirect.permitted(context)) &&
                 selection.route.live() && PeerLinks.lanInbox?.second===this && TextSync.channels[peer.id]===parent &&
-                (claimed.get()!=null||SystemClock.elapsedRealtime()<deadline) && power.isInteractive && !guard.isDeviceLocked
+                (claimed.get()!=null||SystemClock.elapsedRealtime()<deadline) && transferUnlocked(power,guard) &&
+                visit.live()
             override fun storage(job:ExpressInbox)=ReceivedDownloads.pending(context){
                 check(active() && claimed.get()===job && accept.get() && acceptedCount>0)
             }
@@ -161,7 +163,11 @@ internal class PcFileInvite(val peer:String,val items:List<ExpressInbox.Entry>,v
                 else owner.launch{if(active())status="电脑互传已中断，可重新发送"}
             }
         }
-        PeerLinks.lanInbox=parent to gate
+        if(!QuickReceive.tryManual { PeerLinks.lanInbox=parent to gate }){
+            visit.stop()
+            finish("正在处理另一项传输，未切换收件方式。",emptyList())
+            return@LaunchedEffect
+        }
         status=if(directMode)"请在电脑右键文件 → 小米互传。仅本次临时直连，请保持亮屏和此页开启，最多等待 5 分钟。" else if(QuickReceive.enabled(context)) "等待同账号电脑发送 · 局域网自动收件"
             else "等待电脑小米互传 · 仅局域网，不使用直连。可一次接收多个文件，须先确认清单。"
         try{
@@ -169,7 +175,7 @@ internal class PcFileInvite(val peer:String,val items:List<ExpressInbox.Entry>,v
             if(result.isCompleted)finish(result.await(),savedProofs.get())
             else finish((if(directMode)"直连" else "局域网")+"收件已停止，请保持设备在线及页面可见",emptyList())
         }finally{
-            alive.set(false)
+            visit.stop()
             answer.countDown()
             if(PeerLinks.lanInbox?.second===gate)PeerLinks.lanInbox=null
         }
@@ -195,7 +201,7 @@ internal class PcFileInvite(val peer:String,val items:List<ExpressInbox.Entry>,v
         }
     }
     Row{
-        TextButton(onClick={alive.set(false);finish("已停止接收",emptyList())}){Text(if(directMode)"停止直连接收" else "停止局域网接收")}
+        TextButton(onClick={visit.stop();finish("已停止接收",emptyList())}){Text(if(directMode)"停止直连接收" else "停止局域网接收")}
     }
     offer?.let { item ->
         PcFileDialog(item)

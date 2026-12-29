@@ -59,21 +59,35 @@ public final class TransferMeter {
         private final int count;
         private long sent;
         private int confirmed;
+        private String status="正在准备文件…";
+        private boolean started;
+        public void invited(){
+            if(!started)status="等待对端确认接收…";
+        }
+        public String status(){return status;}
+        // Filling the socket is not a receipt. Use a spinner between the last
+        // byte and the final acknowledgement, including empty streams.
+        public int percent(){
+            if(!started||sent==meter.total||confirmed==count)return -1;
+            return (int)Math.min(99,100.0*sent/meter.total);
+        }
         public Sending(int count,long total,long now){
             if(count<1||count>256)throw new IllegalArgumentException();
             this.count=count;meter=new TransferMeter(total,now);
         }
         public String update(long n,long now){
             if(n<sent||n>meter.total||confirmed==count||now<meter.at)return "";
+            started=true;
             sent=n;
-            if(n==meter.total)return waiting();
-            return "第 "+(confirmed+1)+"/"+count+" 个 · "+meter.sample(n,now);
+            status=n==meter.total?waiting():"第 "+(confirmed+1)+"/"+count+" 个 · "+meter.sample(n,now);
+            return status;
         }
         public String streamConfirmed(int index){
             if(index!=confirmed+1||index>count)return "";
+            started=true;
             confirmed=index;
-            if(index==count||sent==meter.total)return waiting();
-            return "已确认 "+index+"/"+count+" 个 · 正在准备下一个文件";
+            status=index==count||sent==meter.total?waiting():"已确认 "+index+"/"+count+" 个 · 正在准备下一个文件";
+            return status;
         }
         private String waiting(){
             return confirmed==count?"全部 "+count+" 个文件流已确认 · 等待整批回执":

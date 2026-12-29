@@ -450,6 +450,12 @@ public final class FileTransfer {
         }
     }
 
+    /** Reuse the strict parser for small UTF-8 control replies on other Lyra services. */
+    public static Map<String,Object> controlObject(byte[] packet) throws IOException {
+        check(packet != null && packet.length > 0 && packet.length <= MAX_HEAD, "Invalid control message length");
+        return new Json(StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(packet)).toString()).object();
+    }
+
     /** Strict, bounded JSON for control metadata, including safe skipping of extension fields. */
     private static final class Json {
         final String s;

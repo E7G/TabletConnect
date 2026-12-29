@@ -21,15 +21,33 @@ import local.tabletshare.lyra.ContinuityText
 import local.tabletshare.lyra.LyraChannel
 
 /** Only a new, deliberate tap on a currently authenticated destination can send. */
-class ShareTextActivity : ComponentActivity() {
+class SelectedTextActivity : ShareTextActivity() {
+    // No result data: the source editor must not replace or delete the selection.
+    override fun onPause() {
+        super.onPause()
+        if (!isFinishing) finish()
+    }
+}
+
+open class ShareTextActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        val text = intent.getStringExtra(Intent.EXTRA_TEXT)
-        if(text==null || !ContinuityText.canShare(text)){ finish();return }
-        val directed=intent.hasExtra(TransferActivity.TARGET)
-        val route=intent.getStringExtra(TransferActivity.TARGET)
-        if(!directed)AutoLinks.restore(this)
+        val selection=this is SelectedTextActivity
+        if(selection){
+            setResult(RESULT_CANCELED)
+            if(savedInstanceState!=null || !transferUnlocked()){finish();return}
+        }
+        val text=runCatching {
+            if(selection) ShareInput.selection(intent) else intent.getStringExtra(Intent.EXTRA_TEXT)
+        }.getOrNull()
+        if(text==null || !ContinuityText.canShare(text)){
+            if(selection) Toast.makeText(this,"请选择 1–2047 字节的普通文字",Toast.LENGTH_SHORT).show()
+            finish();return
+        }
+        val directed=!selection && intent.hasExtra(TransferActivity.TARGET)
+        val route=if(directed)intent.getStringExtra(TransferActivity.TARGET) else null
+        if(!directed && !selection)AutoLinks.restore(this)
         setContent {
             MaterialTheme {
                 val view=LocalView.current

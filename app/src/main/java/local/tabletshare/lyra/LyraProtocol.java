@@ -1,6 +1,7 @@
 // TabletConnect contributors, 2026: adapted for the standalone public edition. See NOTICE.md.
 package local.tabletshare.lyra;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
@@ -61,11 +62,22 @@ public final class LyraProtocol {
  }
  static Map<Integer,Object> fields(byte[] data){return fields(data,0,null);}
  static Map<Integer,Object> fields(byte[] data,int collect,java.util.List<byte[]> rows){
+  return fields(data,collect,rows,0);
+ }
+ // Optional, singular bytes must not be hidden by an ignored fixed field
+ // or a later empty value. Do not change ordinary repeated-field parsing.
+ static Map<Integer,Object> fieldsWithSingleBytes(byte[] data,int tag){
+  if(tag<=0)throw new IllegalArgumentException("Invalid singular tag");
+  return fields(data,0,null,tag);
+ }
+ private static Map<Integer,Object> fields(byte[] data,int collect,java.util.List<byte[]> rows,int singular){
   if(data.length>1048576)throw new IllegalArgumentException("Oversize protobuf message");
   Map<Integer,Object> out=new HashMap<>();int[] at={0};
   while(at[0]<data.length){
    long key=readVarint(data,at);int tag=(int)(key>>>3),wire=(int)(key&7);
    if(tag==0)throw new IllegalArgumentException("Invalid protobuf tag");
+   if(singular!=0&&((key>>>3)>0x1fffffffL||(tag==singular&&(wire!=2||out.containsKey(tag)))))
+    throw new IllegalArgumentException("Invalid singular protobuf field");
    if(wire==0)out.put(tag,readVarint(data,at));
    else if(wire==2){long len=readVarint(data,at);if(len<0 || len>data.length-at[0])throw new IllegalArgumentException("Truncated protobuf bytes");byte[] value=java.util.Arrays.copyOfRange(data,at[0],at[0]+(int)len);
     if(rows!=null&&tag==collect){
@@ -198,6 +210,46 @@ public final class LyraProtocol {
  static byte[] proxyData(int channel,byte[] data){
   byte[] packet=ByteBuffer.allocate(8+data.length).put((byte)0x82).put((byte)0x38).putShort((short)(8+data.length)).putShort((short)0).putShort((short)1).put(data).array();
   return channelFrame(1,concat(ByteBuffer.allocate(4).putInt(channel).array(),packet));
+ }
+ // MiLink OS4 FragmentUtils: the ordered proxy stream has an 8-byte RTM
+ // header per part, distinct from both KCP segmentation and Express events.
+ // Only handle already authenticated proxy payloads, never raw SDK media.
+ static final class ProxyParts {
+  private static final int MAX_PARTS=128, MAX_BYTES=1024*1024;
+  private byte[][] pieces;
+  private int next,total,flags;
+  private long started;
+  synchronized void clear(){
+   if(pieces!=null)for(int i=0;i<next;i++)Arrays.fill(pieces[i],(byte)0);
+   pieces=null;next=total=flags=0;started=0;
+  }
+  private IOException invalid(){
+   clear();
+   return new IOException("代理通道分片无效或已过期");
+  }
+  synchronized byte[] accept(byte[] p,boolean verified,long now)throws IOException{
+   if(p.length<28||p[20]!=(byte)0x82)throw invalid();
+   ByteBuffer h=ByteBuffer.wrap(p);
+   if((h.getShort(22)&65535)!=p.length-20)throw invalid();
+   int at=h.getShort(24)&65535,count=h.getShort(26)&65535;
+   if(pieces==null&&at==0&&count==1)return Arrays.copyOfRange(p,28,p.length);
+   int mode=p[21]&255,size=p.length-28;
+   // No transaction id in this header: accept only a contiguous run from
+   // the same verified child. A missing piece cannot be filled by a new event.
+   if(!verified||p[0]!=16||p[2]!=1||p[3]!=16||(h.getShort(4)&65535)!=p.length||
+      h.getInt(16)!=1||(mode!=0x38&&mode!=0x78)||count<2||count>MAX_PARTS||
+      at!=next||at>=count||size==0||size>MAX_BYTES-total)throw invalid();
+   if(pieces==null){
+    pieces=new byte[count][];started=now;flags=mode;
+   }else if(count!=pieces.length||mode!=flags||now<started||now-started>=10000)throw invalid();
+   pieces[next++]=Arrays.copyOfRange(p,28,p.length);total+=size;
+   if(next<count)return null;
+   byte[] result=new byte[total];
+   int offset=0;
+   for(byte[] piece:pieces){System.arraycopy(piece,0,result,offset,piece.length);offset+=piece.length;}
+   clear();
+   return result;
+  }
  }
  static byte[] receivedPayload(byte[] frame,LyraAuth crypto) throws java.security.GeneralSecurityException {
   int type=(frame[0]&255)>>>3;

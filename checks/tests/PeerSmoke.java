@@ -16,6 +16,13 @@ public final class PeerSmoke {
         byte[] device=concat(number(2,type),text(3,full),account==null?new byte[0]:text(4,account));
         return concat(new byte[]{0},number(1,2),bytes(6,concat(number(1,error),bytes(3,device))));
     }
+    private static byte[] service(String pkg,String name,byte... data){
+        return bytes(14,concat(text(1,name),text(2,pkg),bytes(3,data),number(4,1)));
+    }
+    private static byte[] packet(String full,int type,boolean ack,byte[]...rows){
+        byte[] dev=concat(number(2,type),text(3,full),concat(rows));
+        return concat(new byte[]{0},number(1,ack?2:1),bytes(ack?6:5,bytes(ack?3:2,dev)));
+    }
     public static void main(String[] args) throws Exception {
         DirectSmoke.run();
         String uid="101010", local="DemoNode77", shortId=DeviceCsr.discoveryDeviceId(local);
@@ -41,6 +48,34 @@ public final class PeerSmoke {
                ReconnectPolicy.eligible(true,null,null,null)) throw new AssertionError("reconnect binding");
             boolean mobile=type==1||type==2;
             String alt=shortId+"F".repeat(56), otherType=(type==1?2:1)+":"+full;
+            boolean freshPc=ReconnectPolicy.computerRadio(true,shortId,type,null,full,true,true,pin,null,false);
+            if (freshPc==mobile ||
+                ReconnectPolicy.computerRadio(true,shortId,type,full,null,false,false,pin,null,false)==mobile ||
+                ReconnectPolicy.computerRadio(true,shortId,type,full,full,true,true,pin,null,false)==mobile ||
+                ReconnectPolicy.computerRadio(true,shortId,type,null,null,false,false,pin,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,null,full,false,true,pin,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,null,full,true,false,pin,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,full,null,true,true,pin,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,full,alt,true,true,pin,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,alt,full,true,true,pin,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,null,alt,true,true,pin,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,null,full,true,true,null,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,null,full,true,true,otherType,null,false) ||
+                ReconnectPolicy.computerRadio(true,shortId,type,null,full,true,true,pin,pin,false) ||
+                ReconnectPolicy.computerRadio(false,shortId,type,null,full,true,true,pin,null,false))
+                throw new AssertionError("PC capability escaped activation, pin, type, pause or session");
+            if(!mobile){
+                try {
+                    request("fixture","tablet",2,true,0,true);
+                    throw new AssertionError("direct hello without capability");
+                } catch (IllegalArgumentException expected) {}
+                byte[] hello=request("fixture","tablet",2,true,freshPc?DirectUpgrade.clientCapabilities(true):0,true);
+                java.util.Map<Integer,Object> packet=fields(java.util.Arrays.copyOfRange(hello,4,hello.length));
+                java.util.Map<Integer,Object> sync=DirectSmoke.sub(DirectSmoke.sub(DirectSmoke.sub(packet,2),2),3);
+                if(!Long.valueOf(32).equals(sync.get(3))||!Long.valueOf(416).equals(DirectSmoke.sub(sync,2).get(9)))
+                    throw new AssertionError("fresh verified PC did not receive a direct hello");
+                System.out.println("PASS: first certified PC session direct hello, reconnect, same-prefix mismatch and revocation");
+            }
             if(ReconnectPolicy.fileDirect(true,shortId,type,full,pin,null,pin)!=mobile ||
                ReconnectPolicy.fileDirect(true,shortId,type,full,pin,null,null) ||
                ReconnectPolicy.fileDirect(true,shortId,type,full,pin,null,otherType) ||
@@ -70,6 +105,30 @@ public final class PeerSmoke {
                 if(presence.refresh(5000,true))throw new AssertionError("unverified refresh");
                 LyraNetworking.shareCapabilities(gone,type,full,uid,presence,5000);
                 if(presence.centerAvailable())throw new AssertionError("stale status service");
+                LyraNetworking.SharePresence fresh=new LyraNetworking.SharePresence();
+                byte[] delayed=concat(new byte[]{0},number(1,2),bytes(6,bytes(3,
+                    concat(number(2,type),text(3,full),LyraNetworking.centerService(true)))));
+                LyraNetworking.shareCapabilities(delayed,type,full,uid,fresh,1);
+                LyraNetworking.shareCapabilities(gone,type,full,uid,fresh,1000);
+                LyraNetworking.shareCapabilities(delayed,type,full,uid,fresh,9000);
+                if(fresh.centerAvailable())throw new AssertionError("late ACK revived withdrawn profile");
+                LyraNetworking.shareCapabilities(service,type,full,uid,fresh,999);
+                if(fresh.centerAvailable())throw new AssertionError("old snapshot revived withdrawn profile");
+                reject(()->LyraNetworking.shareCapabilities(service,type,"E".repeat(64),uid,fresh,9500));
+                if(fresh.centerRestartedAfter()!=-1)throw new AssertionError("reply or wrong peer restarted service");
+                LyraNetworking.shareCapabilities(service,type,full,uid,fresh,10000);
+                LyraNetworking.shareCapabilities(service,type,full,uid,fresh,11000);
+                if(fresh.centerRestartedAfter()!=1000)throw new AssertionError("missing verified service restart");
+                byte[] partial=concat(new byte[]{0},number(1,1),bytes(5,bytes(2,
+                    concat(number(2,type),text(3,full),bytes(14,text(1,"shared_channel"))))));
+                LyraNetworking.shareCapabilities(partial,type,full,uid,fresh,11500);
+                if(!fresh.centerAvailable())throw new AssertionError("incomplete list withdrew profile");
+                LyraNetworking.shareCapabilities(gone,type,full,uid,fresh,10999);
+                if(!fresh.centerAvailable())throw new AssertionError("old snapshot withdrew profile");
+                LyraNetworking.shareCapabilities(gone,type,full,uid,fresh,12000);
+                LyraNetworking.shareCapabilities(service,type,full,uid,fresh,16999);
+                if(fresh.centerRestartedAfter()!=-1)throw new AssertionError("short service flap");
+                System.out.println("PASS: authenticated phone service withdrawal and return, no replay on delayed replies");
                 LyraNetworking.shareCapabilities(update,type,full,uid,presence,5100);
                 LyraNetworking.shareCapabilities(sync,type,full,uid,presence,6000);
                 if(presence.refresh(6299,true)||!presence.refresh(6300,true)||presence.refresh(6400,true))
@@ -118,4 +177,3 @@ public final class PeerSmoke {
         System.out.println("PASS: phone, tablet, PC, OTHER_PC bindings; wrong type/account/device/reply refused; no PC CSR");
     }
 }
-

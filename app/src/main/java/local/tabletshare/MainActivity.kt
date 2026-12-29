@@ -6,8 +6,12 @@ import android.content.ComponentName
 import android.content.ServiceConnection
 import android.os.Bundle
 import android.os.IBinder
-import android.view.Gravity
-import android.widget.FrameLayout
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.material3.Icon
 import android.widget.ImageView
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -49,7 +53,6 @@ class MainActivity : ComponentActivity() {
     private var mirrorReady by mutableStateOf(false)
     private var profile by mutableStateOf<ShareDeviceProfile?>(null)
     private var editProfile by mutableStateOf(false)
-    private lateinit var navigation: GlassNavigation
     private var accountJob: Job? = null
     private var desktopOwner by mutableStateOf<DesktopConnectionService?>(null)
     private var appsTick by mutableIntStateOf(0)
@@ -80,28 +83,9 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         selected = savedInstanceState?.getInt("tab") ?: intent.getIntExtra("tab", 0).coerceIn(0, 2)
         profile = ShareDeviceSettings.load(this)
-        val root = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        val content = ComposeView(this).apply { setContent { InterconnectivityTheme { Home() } } }
-        root.addView(content, FrameLayout.LayoutParams(-1, -1))
-        navigation = GlassNavigation(this) { tab -> selected = tab }
-        val dock = FrameLayout(this).apply { clipChildren = false; clipToPadding = false }
-        dock.addView(navigation, FrameLayout.LayoutParams(Ui.dp(this, 368), Ui.dp(this, 66), Gravity.CENTER))
-        root.addView(dock, FrameLayout.LayoutParams(-1, Ui.dp(this, 94), Gravity.BOTTOM))
-        dock.addOnLayoutChangeListener { _, l, _, r, _, _, _, _, _ ->
-            val lp = navigation.layoutParams as FrameLayout.LayoutParams
-            val width = minOf(r - l - Ui.dp(this, 32), Ui.dp(this, 368))
-            if (lp.width != width) { lp.width = width; navigation.layoutParams = lp }
-        }
-        root.setOnApplyWindowInsetsListener { _, insets ->
-            val bars = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
-            (dock.layoutParams as FrameLayout.LayoutParams).also { it.bottomMargin = bars.bottom; dock.layoutParams = it }
-            insets
-        }
-        setContentView(root)
-        navigation.select(selected, false)
-        navigation.backdrop(content)
+        setContentView(ComposeView(this).apply { setContent { InterconnectivityTheme { Home() } } })
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
-            override fun handleOnBackPressed() { if (selected != 0) { selected = 0; navigation.select(0, true) } else { isEnabled = false; onBackPressedDispatcher.onBackPressed() } }
+            override fun handleOnBackPressed() { if (selected != 0) { selected = 0 } else { isEnabled = false; onBackPressedDispatcher.onBackPressed() } }
         })
     }
     override fun onResume() {
@@ -112,7 +96,8 @@ class MainActivity : ComponentActivity() {
         accountJob = lifecycleScope.launch {
             val result = withContext(Dispatchers.IO) { runCatching { val value = CredentialStore(this@MainActivity).load(); value to DeviceCertificates.hasValidCertificate(this@MainActivity, value) }.getOrElse { null to false } }
             credential = result.first; mirrorReady = result.second; accountChecked = true
-            if (mirrorReady) AutoLinks.restore(this@MainActivity)
+            if (mirrorReady) AutoLinks.restore(this@MainActivity,
+                lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
         }
     }
     override fun onStart() {
@@ -148,7 +133,6 @@ class MainActivity : ComponentActivity() {
         // A repeated system entry should reveal the top of the page, not
         // a retained settings dialog or a scrolled-off device list.
         entryRevision++
-        navigation.select(selected,false)
     }
     private fun transfer(mode: String) { startActivity(Intent(this, TransferActivity::class.java).putExtra("mode", mode)) }
     private fun account() { startActivity(Intent(this, MirrorActivity::class.java)) }
@@ -196,7 +180,7 @@ class MainActivity : ComponentActivity() {
             ConfirmDialog("尚无已同步的手机",
                 "先在设备中心连接手机，即可只打开所选应用。也可改用妙享桌面，连接后会先请求整个手机屏幕。",
                 "连接妙享桌面",negative="返回设备中心",
-                onDismiss={phoneRequest=null;selected=0;navigation.select(0,true)},
+                onDismiss={phoneRequest=null;selected=0},
                 onConfirm={
                     phoneRequest=null
                     if(phones().isEmpty()&&desktopOwner?.session()==null)desktop(request.app)
@@ -216,22 +200,71 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable private fun Home() {
+        BoxWithConstraints(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+            val wide=HubLayout.rail(maxWidth.value,maxHeight.value,LocalDensity.current.fontScale)
+            val dockHeight=if(maxHeight<450.dp)70.dp else 86.dp
+            Row(Modifier.fillMaxSize()) {
+                if(wide)DeviceRail()
+                Column(Modifier.weight(1f).fillMaxHeight()){
+                    // Navigation occupies its own measured space. Never overlay a
+                    // device action, even before the user scrolls the last row up.
+                    Box(Modifier.weight(1f).fillMaxWidth()){ Pages() }
+                    if(!wide)Box(Modifier.fillMaxWidth().height(dockHeight).padding(horizontal=12.dp),
+                        contentAlignment=Alignment.Center){
+                        AndroidView(factory={
+                            GlassNavigation(this@MainActivity){ tab -> selected=tab }.also{ it.select(selected,false) }
+                        },update={it.sync(selected)},
+                            modifier=Modifier.widthIn(max=368.dp).fillMaxWidth().height(66.dp))
+                    }
+                }
+            }
+        }
+    }
+
+    @Composable private fun DeviceRail(){
+        val colors=MaterialTheme.colorScheme
+        val icons=listOf(R.drawable.nav_devices,R.drawable.nav_mirror,R.drawable.nav_settings)
+        Column(Modifier.width(96.dp).fillMaxHeight().background(colors.surfaceContainerLow)
+            .selectableGroup().verticalScroll(rememberScrollState()).padding(horizontal=8.dp,vertical=16.dp),
+            verticalArrangement=Arrangement.spacedBy(12.dp)){
+            listOf("设备中心","妙享桌面","设置").forEachIndexed{ index,title ->
+                val current=selected==index
+                val ink=if(current)colors.primary else colors.onSurfaceVariant
+                Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                    .background(if(current)colors.primary.copy(alpha=.13f) else colors.surfaceContainerLow)
+                    .selectable(current,role=Role.Tab,onClick={selected=index}).padding(vertical=14.dp),
+                    horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(6.dp)){
+                    Icon(painterResource(icons[index]),null,Modifier.size(24.dp),tint=ink)
+                    Text(title,fontSize=13.sp,lineHeight=17.sp,color=ink,fontWeight=FontWeight.Medium)
+                }
+            }
+        }
+    }
+
+    @Composable private fun Pages() {
         appsTick
         val desktopArt = painterResource(drawable("devices_hero"))
 
         Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
-            PageTitle(arrayOf("跨端智联", "妙享桌面", "互联设置")[selected], back = { finish() })
+            PageTitle(arrayOf("融合设备中心", "妙享桌面", "互联设置")[selected]) {
+                if(selected==0)TextButton(onClick={account()}){Text(if(mirrorReady)"小米账号" else "账号设置")}
+            }
             key(entryRevision) { RetainedTabPages(selected) { tab -> when (tab) {
-                0 -> PageContent(bottom = 112) {
+                0 -> PageContent(maxPageWidth = 1120) {
                     if (selected == 0) DevicePanel(profile?.name.orEmpty(), desktopOwner?.session()?.let { it.ready(it.mainScreen()) } == true,
                         certificateReady = mirrorReady, accountChecked = accountChecked, onAccount = { account() },
-                        onPhone = { selected = 1; navigation.select(1, true) },
+                        onPhone = {
+                            when {
+                                !accountChecked -> Toast.makeText(this@MainActivity,"正在检查小米账号",Toast.LENGTH_SHORT).show()
+                                !hasMedia -> selected=1
+                                else -> desktop()
+                            }
+                        },
                         onSend = { transfer("send") }, onReceive = { transfer("receive") })
                     if (hasMedia) PhoneAppsSection()
-                    ActionRow("小米账号", when { !accountChecked -> "检查中"; mirrorReady -> "设备证书就绪"; credential != null -> "已登录 · 设备证书未就绪"; else -> "扫码登录" }, leading = { Avatar(credential) }) { account() }
 
                 }
-                1 -> PageContent(bottom = 112) {
+                1 -> PageContent() {
                     Card(insideMargin = PaddingValues(24.dp)) {
                         Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) { Image(desktopArt, null, Modifier.widthIn(max = 320.dp).height(168.dp)) }
                         Text("在平板上使用手机", fontSize = 23.sp, fontWeight = FontWeight.Medium)
@@ -249,7 +282,7 @@ class MainActivity : ComponentActivity() {
                     if (hasMedia) PhoneAppsSection()
                     Note(if (credential == null) "首次使用，请扫码登录与手机相同的小米账号。" else "手机和平板保持同一个 WLAN，连接时在手机上允许。")
                 }
-                2 -> PageContent(bottom = 112) {
+                2 -> PageContent() {
                     ActionRow(credential?.displayName?.ifBlank { "小米账号" } ?: "登录小米账号", credential?.let { "${it.maskedUser()} · 已登录" } ?: "登录后使用妙享桌面", leading = { Avatar(credential) }) { account() }
                     Spacer(Modifier.height(8.dp)); Note("此设备")
                     val saved = AutoLinks.entries(this@MainActivity)
@@ -264,6 +297,8 @@ class MainActivity : ComponentActivity() {
                     Note("同账号已验证设备可直接发送，不用打开收件页。手机和平板可在设备详情中单独允许临时直连，传完即断。文件保存到 Download，不自动打开。熄屏停止收件，普通附近设备仍需确认。")
                     var disable by remember { mutableStateOf(false) }
                     var forget by remember { mutableStateOf<Pair<String,String>?>(null) }
+                    var managing by remember { mutableStateOf<Pair<String,String>?>(null) }
+                    if(selected!=2)LaunchedEffect(Unit){managing=null;forget=null;disable=false}
                     ActionRow("自动重连", if (auto) "已开启 · 记住 " + saved.size + " 台设备" else "已关闭 · 保留 " + saved.size + " 台设备") {
                         if(auto)disable=true else AutoLinks.toggle(this@MainActivity)
                     }
@@ -273,11 +308,37 @@ class MainActivity : ComponentActivity() {
                             disable=false
                             if(AutoLinks.enabled(this@MainActivity))AutoLinks.toggle(this@MainActivity)
                         })
+                    if(saved.isNotEmpty())Note("已配对设备")
                     saved.forEach { (id,binding) ->
                         val online=PeerLinks.states[id]?.online==true
                         ActionRow(AutoLinks.alias(this@MainActivity,id),
-                            (when {online->"已连接";AutoLinks.paused(this@MainActivity,id,binding)->"已暂停";auto->"等待上线";else->"已记住"})+" · 忘记设备") {
-                            forget=id to binding
+                            (when {online->"已连接";AutoLinks.paused(this@MainActivity,id,binding)->"已暂停";auto->"等待上线";else->"已记住"})+" · 管理设备") {
+                            managing=id to binding
+                        }
+                    }
+                    managing?.let{ (id,binding)->
+                        val peer=PeerLinks.states[id]?.target
+                        val match=peer!=null&&binding=="${peer.type}:"+PeerLinks.pinned(peer)
+                        if(selected==2&&saved[id]==binding) {
+                            if(peer!=null&&match)LinkDialog(peer,profile?.name.orEmpty(),mirrorReady,accountChecked,
+                                account={managing=null;account()},dismiss={managing=null},initial=HubPage.MANAGE)
+                            else {
+                                val paused=AutoLinks.paused(this@MainActivity,id,binding)
+                                AlertDialog(onDismissRequest={managing=null},
+                                    title={Text(AutoLinks.alias(this@MainActivity,id))},
+                                    text={Column{
+                                        Text(when{!auto->"自动重连已关闭";paused->"已暂停连接";else->"等待设备上线，将自动验证并连接。"})
+                                        if(auto&&paused)TextButton(onClick={
+                                            if(!needsLan())AutoLinks.setPaused(this@MainActivity,id,binding,false)
+                                            else Toast.makeText(this@MainActivity,"请先允许局域网访问",Toast.LENGTH_SHORT).show()
+                                            managing=null
+                                        }){Text("恢复连接")}
+                                        TextButton(onClick={managing=null;forget=id to binding}){
+                                            Text("忘记设备",color=MaterialTheme.colorScheme.error)
+                                        }
+                                    }},
+                                    confirmButton={TextButton(onClick={managing=null}){Text("完成")}})
+                            }
                         }
                     }
                     forget?.let { (id,binding) ->

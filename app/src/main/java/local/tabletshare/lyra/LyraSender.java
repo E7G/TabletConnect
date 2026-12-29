@@ -4,7 +4,6 @@ import local.tabletshare.FileTransfer;
 import java.io.*;
 import java.net.*;
 import java.nio.*;
-import java.security.MessageDigest;
 import java.util.*;
 import java.util.function.Consumer;
 import java.util.concurrent.FutureTask;
@@ -20,6 +19,9 @@ public final class LyraSender implements AutoCloseable {
  private volatile LyraChannel computer;
  private volatile String pcStep="验证电脑";
  public String computerStep(){return pcStep;}
+ public enum Delivery { SENDING, DECLINED, AWAITING_RECEIPT, CONFIRMED }
+ private volatile Delivery delivery=Delivery.SENDING;
+ public Delivery delivery(){return delivery;}
  private volatile LyraExpress express;private volatile Exception dataError;private Thread dataThread;
  private final java.util.concurrent.ConcurrentLinkedQueue<byte[]> outgoing=new java.util.concurrent.ConcurrentLinkedQueue<>();
  private InetAddress peerAddress;private List<byte[]> fileInvitation;
@@ -28,6 +30,10 @@ public final class LyraSender implements AutoCloseable {
  private boolean invitationAccepted,streamStarted,completionRequested,completed;private volatile long fileBytesSent;
  private volatile FutureTask<TransferProof> writer;
  private long fileStart;
+ // The peer can see EOF before the Android document provider finishes close().
+ // Keep handling control traffic and revocation while the local proof settles.
+ private boolean receiptPending;
+ private long receiptDeadline;
  private final List<TransferProof> proofs=new ArrayList<>();
  public List<TransferProof> proofs()throws IOException{
   if(!completed)throw new IOException("没有收到完整回执");
@@ -46,13 +52,10 @@ public final class LyraSender implements AutoCloseable {
  private final ByteArrayOutputStream fragments=new ByteArrayOutputStream(),frames=new ByteArrayOutputStream();
 
  private static final class Pending {byte[] data;long last;int attempts;Pending(byte[] data){this.data=data;}}
- public LyraSender(android.content.Context context,Consumer<String> status){
-  localPackage=context.getPackageName();localName=local.tabletshare.ShareDeviceSettings.load(context).name;this.status=status;
-  try{android.content.pm.PackageInfo info=context.getPackageManager().getPackageInfo(context.getPackageName(),android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES);
-   byte[] digest=MessageDigest.getInstance("SHA-256").digest(info.signingInfo.getApkContentsSigners()[0].toByteArray());
-   StringBuilder value=new StringBuilder();for(byte b:digest){if(value.length()>0)value.append(':');value.append(String.format(Locale.ROOT,"%02X",b&255));}
-   channelUserInfo=LyraProtocol.channelUserInfo(context.getPackageName(),value.toString());
-  }catch(Exception e){throw new IllegalStateException("无法读取本应用签名",e);}
+ public interface Identity extends LyraAccountAuth.Identity {String discoveryId();}
+ LyraSender(String pkg,String name,String signer,Consumer<String> status){
+  localPackage=pkg;localName=name;this.status=status;
+  channelUserInfo=LyraProtocol.channelUserInfo(pkg,signer);
  }
  private static long now(){return System.nanoTime()/1_000_000L;}
  private java.util.function.BooleanSupplier permitted=()->true;
@@ -63,16 +66,16 @@ public final class LyraSender implements AutoCloseable {
   if(target.type!=1)throw new IOException("电脑需要已验证的同账号会话");
   sendInternal(target,sources,null);
  }
- public void sendVerified(LanDiscovery.Target target,List<FileTransfer.Source> sources,local.tabletshare.account.PairingIdentity identity)throws Exception{
+ public void sendVerified(LanDiscovery.Target target,List<FileTransfer.Source> sources,Identity identity)throws Exception{
   if(target.type==4 || target.type==14 || target.type==21){sendComputer(target,sources,identity);return;}
   if(target.type!=1 && target.type!=2)throw new IOException("不支持的设备");
   sendInternal(target,sources,Objects.requireNonNull(identity));
  }
-  public void sendComputer(LanDiscovery.Target target,List<FileTransfer.Source> sources,local.tabletshare.account.PairingIdentity identity)throws Exception{
+ public void sendComputer(LanDiscovery.Target target,List<FileTransfer.Source> sources,Identity identity)throws Exception{
   if(target.type!=4 && target.type!=14 && target.type!=21)throw new IOException("电脑类型错误");
   sendInternal(target,sources,Objects.requireNonNull(identity));
  }
- private void sendInternal(LanDiscovery.Target target,List<FileTransfer.Source> sources,local.tabletshare.account.PairingIdentity identity)throws Exception{
+ private void sendInternal(LanDiscovery.Target target,List<FileTransfer.Source> sources,Identity identity)throws Exception{
   if(sources.isEmpty()||sources.size()>256)throw new IOException("请选择 1 至 256 个文件");
   String task=Long.toString(System.currentTimeMillis());
    try {
@@ -94,7 +97,7 @@ public final class LyraSender implements AutoCloseable {
     note("建立 Lyra 连接，端口 "+target.port+"，本地端口 "+active.getLocalPort());
     sendFrame(LyraProtocol.request(UUID.randomUUID().toString().substring(0,8).toUpperCase(Locale.ROOT),localName));long deadline=now()+90000,lastBytes=0;int lastFile=0;
     while(now()<deadline){
-     check();if(dataError!=null)throw dataError;long time=now();
+     check();if(dataError!=null)throw dataError;finishStream();long time=now();
      if(fileBytesSent!=lastBytes||fileIndex!=lastFile){lastBytes=fileBytesSent;lastFile=fileIndex;deadline=time+90000;}
      byte[] next;while((next=outgoing.poll())!=null)sendFrame(LyraProtocol.userPayload(auth,remoteNetId,LyraProtocol.proxyData(peerChannel,next)));
      for(Map.Entry<Integer,Pending> entry:pending.entrySet()){
@@ -103,7 +106,7 @@ public final class LyraSender implements AutoCloseable {
      byte[] bytes=new byte[65507];DatagramPacket packet=new DatagramPacket(bytes,bytes.length);
      try{active.receive(packet);}catch(SocketTimeoutException e){continue;}
      input(bytes,packet.getLength());
-     if(completed){proofs();note("手机已确认全部文件接收完成，共 "+fileBytesSent+" 字节");return;}
+     if(completed){proofs();delivery=Delivery.CONFIRMED;note("手机已确认全部文件接收完成，共 "+fileBytesSent+" 字节");return;}
     }
     throw new IOException("等待超时："+phase+"；已发送正文 "+fileBytesSent+" 字节，尚未收到完整接收确认");
    } finally { close(); }
@@ -177,11 +180,11 @@ public final class LyraSender implements AutoCloseable {
 
  private final LyraExpress.PcReplies replies=new LyraExpress.PcReplies();
  private boolean probe,checked;
- public void checkComputer(LanDiscovery.Target target,local.tabletshare.account.PairingIdentity identity)throws Exception {
+ public void checkComputer(LanDiscovery.Target target,Identity identity)throws Exception {
   if(target.type!=4 && target.type!=14 && target.type!=21)throw new IOException("电脑类型错误");
   probe=true;try{runComputer(target,identity);}finally{close();}
  }
- private void runComputer(LanDiscovery.Target target,local.tabletshare.account.PairingIdentity identity)throws Exception{
+ private void runComputer(LanDiscovery.Target target,Identity identity)throws Exception{
   LyraChannel.Listener listener=new LyraChannel.Listener(){
    long deadline,lastBytes;
    int lastIndex;
@@ -200,21 +203,26 @@ public final class LyraSender implements AutoCloseable {
      if(f.branch!=1 || LyraExpress.intField(f,3)<1 || LyraExpress.intField(f,3)>65535 || f.fields.get(4)==null || f.fields.get(4).length!=16)throw new IOException("Express 握手无效");
      checked=true;computer.close();return;
     }
-    if(f.branch==2){
-     if(!Integer.valueOf(5).equals(f.types.get(1)))throw new IOException("电脑回执数据类型异常");
-     byte[] packet=f.fields.get(1);
-     if(packet!=null && packet.length>=2 && packet[0]==8)pcStep="核对电脑回执 "+(packet[1]&255)+" · "+packet.length+" 字节";
-    }
-    onExpress(f);
+    int kind;
+    try{kind=replies.accept(f);}
+    catch(LyraExpress.Declined declined){delivery=Delivery.DECLINED;throw declined;}
+    if(kind==LyraExpress.PcReplies.MORE)return; // partial replies cannot renew the deadline
+    if(kind==LyraExpress.PcReplies.OTHER)onExpress(f);
+    else if(kind==2&&!invitationAccepted){
+     pcStep="等待电脑接收文件流";invitationAccepted=true;requestNextFile();
+    }else if(kind==8&&completionRequested&&fileIndex==sourceFiles.size()&&!streamStarted){
+     completed=true;
+    }else throw new IOException("电脑回执阶段无效");
     deadline=now()+90000;
     if(completed){
      if(fileIndex!=sourceFiles.size()||fileBytesSent!=totalBytes)throw new IOException("文件回执不完整");
-     proofs();computer.close();
+     proofs();delivery=Delivery.CONFIRMED;computer.close();
     }
    }
    public void pollTransfer()throws Exception{
     check();
     if(dataError!=null)throw dataError;
+    finishStream();
     if(fileBytesSent!=lastBytes || fileIndex!=lastIndex){
      lastBytes=fileBytesSent;lastIndex=fileIndex;deadline=now()+90000;
     }
@@ -228,7 +236,7 @@ public final class LyraSender implements AutoCloseable {
   };
   String business=(target.type==1||target.type==2)?"com.miui.mishare.connectivity:miLyraShareTransfer":(target.type==14?"com.xiaomi.hyperConnect:miLyraShareTransfer":"pcmanager:miLyraShareTransfer");
   computer=new LyraChannel(business,LyraExpress.profile(channelUserInfo),listener,
-    new LyraAccountAuth(identity),identity.discoveryId,localName);
+    new LyraAccountAuth(identity),identity.discoveryId(),localName);
   check();
   computer.run(target.address,target.port);
   if(probe ? !checked : !completed)throw new IOException("没有收到电脑完成回执");
@@ -238,16 +246,9 @@ public final class LyraSender implements AutoCloseable {
      pcStep="建立文件数据连接";
      express=new LyraExpress(this::note);
      dataThread=new Thread(()->{try{express.connect(peerAddress,event);check();pcStep="等待电脑确认邀请";outgoing.addAll(fileInvitation);note("正在发送文件邀请，等待对端确认");}catch(Exception e){if(!closed){dataError=e;note("文件数据通道未建立");}}},"Lyra-Express");dataThread.start();
-    }else if(event.branch==2 && express!=null){
+    }else if(event.branch==2 && express!=null && computer==null){
      byte[] message=event.fields.get(1);
-     if(computer!=null){
-      int kind=replies.accept(message);
-      if(kind==2&&!invitationAccepted){
-       pcStep="等待电脑接收文件流";invitationAccepted=true;requestNextFile();
-      }else if(kind==8&&completionRequested&&fileIndex==sourceFiles.size()&&!streamStarted){
-       completed=true;
-      }else throw new IOException("电脑回执阶段无效");
-     }else if(message!=null)handleBusiness(message);
+     if(message!=null)handleBusiness(message);
     }
     else if(event.branch==4){
      int id=LyraExpress.intField(event,1),code=LyraExpress.intField(event,2);
@@ -272,18 +273,29 @@ public final class LyraSender implements AutoCloseable {
      new Thread(task,"Lyra-File").start();
     }else if(event.branch==5){
      int id=LyraExpress.intField(event,1),code=LyraExpress.intField(event,2);
-     if(!streamStarted||id!=fileIndex+1||fileIndex>=sourceFiles.size())throw new IOException("文件完成回应与当前任务不匹配");
+     if(!streamStarted||receiptPending||writer==null||id!=fileIndex+1||fileIndex>=sourceFiles.size())throw new IOException("文件完成回应与当前任务不匹配");
      if(code!=1)throw new IOException("对端接收文件流失败："+code);
-     FileTransfer.Source source=sourceFiles.get(fileIndex);
+     receiptPending=true;
+     receiptDeadline=now()+15000;
      pcStep="核对文件流回执";
-     TransferProof result=TransferProof.confirm(writer,source.name,source.size,fileBytesSent-fileStart);
-     check();
-     if(dataError!=null)throw new IOException("文件传输中断",dataError);
-     proofs.add(result);writer=null;
-     try{streamConfirmed.accept(proofs.size());}catch(RuntimeException ignored){}
-     note("对端已确认文件流 "+(fileIndex+1));
-     fileIndex++;streamStarted=false;requestNextFile();
+     finishStream();
     }
+ }
+ private void finishStream()throws IOException{
+  if(!receiptPending)return;
+  if(now()>=receiptDeadline)throw new SocketTimeoutException("等待文件提供器关闭超时");
+  if(!writer.isDone())return;
+  FileTransfer.Source source=sourceFiles.get(fileIndex);
+  TransferProof result=TransferProof.confirm(writer,source.name,source.size,fileBytesSent-fileStart);
+  check();
+  if(dataError!=null)throw new IOException("文件传输中断",dataError);
+  proofs.add(result);writer=null;receiptPending=false;
+  try{streamConfirmed.accept(proofs.size());}catch(RuntimeException ignored){}
+  note("对端已确认文件流 "+(fileIndex+1));
+  fileIndex++;streamStarted=false;
+  // The callback may itself revoke the grant. Never queue the next file
+  // or a commit request on a retired session.
+  check();requestNextFile();
  }
  private void handleBusiness(byte[] message) throws IOException {
   note("收到文件业务回应");Map<Integer,Object> envelope=LyraProtocol.fields(message);
@@ -291,15 +303,22 @@ public final class LyraSender implements AutoCloseable {
   if(!(raw instanceof byte[]))throw new IOException("文件业务回应缺少内容");Map<Integer,Object> body=LyraProtocol.fields((byte[])raw);
   if(tag==2&&!invitationAccepted){
    LyraExpress.requireRequestId(body,1);
-   int reason=((Long)body.getOrDefault(3,0L)).intValue();if(reason!=0)throw new IOException("手机拒绝接收："+reason);
+   long reason=(Long)body.getOrDefault(3,0L);
+   if(reason!=0){delivery=Delivery.DECLINED;throw new LyraExpress.Declined();}
    pcStep="等待电脑接收文件流";invitationAccepted=true;note("手机已同意接收文件");requestNextFile();
   }else if(tag==8&&completionRequested){LyraExpress.requireRequestId(body,2);completed=true;phase="手机确认接收完成";}
   else if(tag==3||tag==5)throw new IOException("手机取消或报告传输错误");
  }
  private void requestNextFile(){
   if(fileIndex<sourceFiles.size()){phase="等待文件流开始确认";outgoing.add(LyraExpress.stream(computer!=null?++businessSequence:0,fileIndex+1,sourceFiles.get(fileIndex)));}
-  else{pcStep="等待电脑完成回执";completionRequested=true;phase="等待任务完成确认";byte[] body=LyraProtocol.concat(LyraProtocol.number(1,2),LyraProtocol.text(2,taskId));outgoing.add(LyraExpress.business(++businessSequence,LyraProtocol.concat(LyraProtocol.number(1,7),LyraProtocol.bytes(2,body))));}
+  else{
+   pcStep="等待电脑完成回执";completionRequested=true;phase="等待任务完成确认";
+   // Stream receipts alone don't mean the remote provider committed.
+   // A lost final ACK, however, is not proof that publication failed.
+   delivery=Delivery.AWAITING_RECEIPT;
+   byte[] body=LyraProtocol.concat(LyraProtocol.number(1,2),LyraProtocol.text(2,taskId));
+   outgoing.add(LyraExpress.business(++businessSequence,LyraProtocol.concat(LyraProtocol.number(1,7),LyraProtocol.bytes(2,body))));
+  }
  }
  @Override public void close(){closed=true;FutureTask<TransferProof> writing=writer;if(writing!=null)writing.cancel(true);LyraChannel pc=computer;if(pc!=null)pc.close();DatagramSocket active=socket;if(active!=null)active.close();LyraExpress data=express;if(data!=null)data.close();}
 }
-

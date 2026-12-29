@@ -4,6 +4,7 @@ package local.tabletshare
 import android.app.KeyguardManager
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.PowerManager
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.ui.Alignment
@@ -19,6 +20,8 @@ import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicReference
 
+private enum class ClipAction { IMAGE, SAVE_ONE, INSPECT }
+
 /** A file notification carries no grant to read the remote file. Fetch the manifest
  * only on demand. One tap may authorize one single-file notice, never future notices. */
 @Composable internal fun ClipboardFilesPanel(g:TextSync.Grant) {
@@ -28,28 +31,45 @@ import java.util.concurrent.atomic.AtomicReference
     val seq=notice?.sequence ?: -1
     var proofs by remember(g,notice){mutableStateOf<List<TransferProof>>(emptyList())}
     val saved=proofs.isNotEmpty()
-    var single by remember(g,notice){mutableStateOf(false)}
-    var copyImage by remember(g,notice){mutableStateOf(false)}
+    var action by remember(g,notice){mutableStateOf<ClipAction?>(null)}
     var copied by remember(g,notice){mutableStateOf(false)}
-    var running by remember(g,notice){mutableStateOf(false)}
+    val running=action!=null
     var info by remember(g,notice){mutableStateOf<List<ClipboardFile.Info>>(emptyList())}
     var selection by remember(g,notice){mutableIntStateOf(0)}
     var request by remember(g,notice){mutableStateOf<((Int) -> Unit)?>(null)}
     var note by remember(g,notice){mutableStateOf("")}
-    if(running && notice!=null)LaunchedEffect(g,notice){
-        val paste=copyImage&&notice.imageCode>=0&&notice.files==1
+    fun start(choice:ClipAction){
+        if(action!=null||notice==null||!view.hasWindowFocus()||!TextSync.sameFileGrant(g,notice))return
+        info=emptyList()
+        selection=0
+        note=when(choice){
+            ClipAction.IMAGE -> "正在请求图片信息…"
+            ClipAction.SAVE_ONE -> "正在接收本次复制的单个文件"
+            ClipAction.INSPECT -> "正在向对端请求文件信息"
+        }
+        action=choice
+    }
+    val selectedAction=action
+    if(selectedAction!=null && notice!=null)LaunchedEffect(g,notice,selectedAction){
+        val paste=selectedAction==ClipAction.IMAGE
         val prepared=AtomicReference<File?>()
         val revoked=java.util.concurrent.atomic.AtomicBoolean()
         val copyUntil=android.os.SystemClock.elapsedRealtime()+30000L
-        val allowOne=single && notice.files==1
+        val allowOne=selectedAction==ClipAction.SAVE_ONE && notice.files==1
         val channel=AtomicReference<LyraChannel?>()
         val scope=this
         val target=PeerLinks.states[g.id]?.target
         val pin=target?.let { PeerLinks.pinned(it) }
-        val route=target?.let { PeerLinks.fileClipboardRoute(it) }
+        val route=target?.let { PeerLinks.clipboardRoute(it) }
         if(target==null || pin==null || route==null || !TextSync.sameFileGrant(g,notice)){
-            running=false;note="连接已变化，请重新选择设备";return@LaunchedEffect
+            action=null;note="连接已变化，请重新选择设备";return@LaunchedEffect
         }
+        val claim=QuickReceive.reserveClipboardPull()
+        if(claim==null){
+            action=null;note="正在使用其他传输通道，请在本次传输结束后再试";return@LaunchedEffect
+        }
+        // Keep the claim through worker cancellation and staged-file cleanup.
+        coroutineContext.job.invokeOnCompletion { claim.close() }
         val completed=AtomicReference<List<TransferProof>>(emptyList())
         val worker=async(Dispatchers.IO){
             runCatching {
@@ -71,10 +91,12 @@ import java.util.concurrent.atomic.AtomicReference
                     var phase=0
                     var manifest=emptyList<ClipboardFile.Info>()
                     val approved=java.util.concurrent.atomic.AtomicInteger(0)
+                    val power=context.getSystemService(PowerManager::class.java)
+                    val guard=context.getSystemService(KeyguardManager::class.java)
                     fun checkSession(){
                         check(!revoked.get()&&scope.isActive && route.live() && TextSync.sameFileGrant(g,notice) &&
                             (!paste||android.os.SystemClock.elapsedRealtime()<copyUntil) &&
-                            !context.getSystemService(KeyguardManager::class.java).isDeviceLocked)
+                            transferUnlocked(power,guard))
                     }
                     val listener=object:LyraChannel.Listener{
                         override fun clipboardFiles()=true
@@ -118,12 +140,12 @@ import java.util.concurrent.atomic.AtomicReference
                                         approved.set(1)
                                         scope.launch {note="正在接收单个文件并校验…"}
                                     }else scope.launch {
-                                        if(!running||!TextSync.sameFileGrant(g,notice))return@launch
+                                        if(!scope.isActive||action!=selectedAction||!TextSync.sameFileGrant(g,notice))return@launch
                                         info=offer
                                         selection=if(offer.size==1&&offer.first().size<=ClipboardFile.LIMIT)1 else 0
                                         note="只下载勾选的文件，合计最多 512 MiB。"
                                         request={ mask ->
-                                            if(running&&request!=null&&ClipboardFile.selectionBytes(offer,mask)>=0){
+                                            if(scope.isActive&&action==selectedAction&&request!=null&&ClipboardFile.selectionBytes(offer,mask)>=0){
                                                 request=null
                                                 try{
                                                     checkSession()
@@ -218,6 +240,7 @@ import java.util.concurrent.atomic.AtomicReference
                         scope.isActive&&view.hasWindowFocus()&&view.isShown&&route.live()&&
                             android.os.SystemClock.elapsedRealtime()<copyUntil&&TextSync.sameFileGrant(g,notice)
                     }
+                    PcTextSync.discardPending() // do not overwrite this tap with an older queued text
                     prepared.compareAndSet(png,null)
                 }.getOrDefault(false)
                 note=when {
@@ -233,7 +256,10 @@ import java.util.concurrent.atomic.AtomicReference
             val code=Regex("（(-?[0-9]{1,10})）").find(result?.exceptionOrNull()?.message.orEmpty())?.groupValues?.get(1)
             note=when{
                 proofs.isNotEmpty()->"已保存 "+proofs.size+" 个文件到 Download，回读校验通过"
+                result?.exceptionOrNull() is local.tabletshare.lyra.PendingBatch.PublicationUnknown ->
+                    local.tabletshare.lyra.PendingBatch.PublicationUnknown.MESSAGE
                 result?.exceptionOrNull() is ReceivedDownloads.SaveException -> "保存或校验失败，请检查可用空间并重试"
+                result?.exceptionOrNull() is ClipboardFile.AmbiguousOffer -> "对端未能区分同名文件，请在对端分开复制"
                 result?.exceptionOrNull() is IllegalArgumentException -> "文件信息无效或空间不足，未保存"
                 result==null->"文件请求超时，请重新复制"
                 code!=null->"对端未接受请求 · 状态 "+code
@@ -243,9 +269,10 @@ import java.util.concurrent.atomic.AtomicReference
             revoked.set(true)
             worker.cancel();channel.getAndSet(null)?.close()
             prepared.getAndSet(null)?.delete()
-            request=null;running=false;copyImage=false
+            request=null;action=null
         }
     }
+    if(!running)AutoReceiveCard(inDialog=true)
     Text(note.ifBlank{g.note},style=MaterialTheme.typography.bodyMedium)
     TransferProofs(proofs,received=true)
     val bytes=ClipboardFile.selectionBytes(info,selection)
@@ -274,7 +301,11 @@ import java.util.concurrent.atomic.AtomicReference
             ),verticalAlignment=Alignment.CenterVertically) {
                 Checkbox(checked=checked,onCheckedChange=null,enabled=enabled,modifier=Modifier.padding(10.dp))
                 Column(Modifier.weight(1f).padding(vertical=6.dp)){
-                    Text("\u2068"+entry.name+"\u2069",color=deviceTextColor(),style=MaterialTheme.typography.bodyMedium)
+                    val prefix=if(entry.collision)"第 "+(i+1)+" 项 · " else ""
+                    Text(prefix+"\u2068"+entry.originalName+"\u2069",color=deviceTextColor(),style=MaterialTheme.typography.bodyMedium)
+                    if(entry.name!=entry.originalName)
+                        Text("重名，拟保存为 \u2068"+entry.name+"\u2069",style=MaterialTheme.typography.bodySmall,
+                            color=MaterialTheme.colorScheme.primary)
                     Text(if(enabled)entry.size.toString()+" 字节" else "超过 512 MiB，不能通过剪贴板接收",
                         style=MaterialTheme.typography.bodySmall)
                 }
@@ -283,18 +314,12 @@ import java.util.concurrent.atomic.AtomicReference
     }
     if(notice!=null&&notice.imageCode>=0&&!running&&!saved&&!copied){
         Text("将覆盖平板剪贴板，不读取原内容。仅限单张静态图片，最大 32 MiB、约 840 万像素。",style=MaterialTheme.typography.bodySmall)
-        Button(modifier=Modifier.fillMaxWidth(),onClick={
-            if(view.hasWindowFocus()&&TextSync.sameFileGrant(g,notice)){
-                single=false;copyImage=true;info=emptyList();note="正在请求图片信息…";running=true
-            }
-        }){Text("复制图片到平板")}
+        Button(modifier=Modifier.fillMaxWidth(),onClick={start(ClipAction.IMAGE)}){Text("复制图片到平板")}
     }
     Column {
         if(seq>=0&&!running&&!saved){
-            if(notice?.files==1)FilledTonalButton(onClick={
-                single=true;info=emptyList();note="正在接收本次复制的单个文件";running=true
-            }){Text(if(notice.imageCode>=0)"保存原图到下载目录" else "直接接收 1 个文件")}
-            TextButton(onClick={single=false;info=emptyList();note="正在向对端请求文件信息";running=true}){Text("查看文件信息")}
+            if(notice?.files==1)FilledTonalButton(onClick={start(ClipAction.SAVE_ONE)}){Text(if(notice.imageCode>=0)"保存原图到下载目录" else "直接接收 1 个文件")}
+            TextButton(onClick={start(ClipAction.INSPECT)}){Text("查看文件信息")}
         }
         if(running&&request!=null)Button(enabled=bytes>=0,onClick={request?.invoke(selection)}){
             Text(if(count==0)"接收到下载目录" else "接收 "+count+" 个文件")

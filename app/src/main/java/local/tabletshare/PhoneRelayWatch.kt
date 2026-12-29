@@ -147,6 +147,7 @@ internal object PhoneRelayWatch {
     fun stopIf(id:String){if(pending?.id==id)stop()}
     fun stopFor(token:String?){if(active(token))stop()}
     fun ended(owner:PhoneRelayOwner){if(pending?.owner===owner)stop()}
+    fun waiting()=pending!=null
     fun active(token:String?)=token!=null&&pending?.owner?.route?.token()==token
 }
 

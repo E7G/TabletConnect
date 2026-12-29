@@ -274,15 +274,21 @@ import java.util.concurrent.atomic.AtomicReference
         if(allow){
             Row(verticalAlignment=androidx.compose.ui.Alignment.CenterVertically){
                 Text("优先低延迟",modifier=Modifier.weight(1f),style=MaterialTheme.typography.bodyLarge)
-                Switch(checked=AutoLinks.preferLan(context,peer,full),enabled=global==null&&!waiting&&!running,
+                Switch(checked=AutoLinks.preferLan(context,peer,full)&&!AutoLinks.displayAllowed(context,peer,full),
+                    enabled=global==null&&!waiting&&!running&&!AutoLinks.displayAllowed(context,peer,full),
                     onCheckedChange={AutoLinks.setPreferLan(context,peer,full,it)})
             }
-            Text("电脑请求直连时，改由平板通过当前局域网连接同一台电脑一次。关闭则沿用直连。",
+            Text(if(AutoLinks.displayAllowed(context,peer,full))"后台投屏已开。电脑发起时先直连，协商后区分键鼠与投屏。"
+                else "电脑请求直连时，改由平板通过当前局域网连接同一台电脑一次。关闭则沿用直连。",
                 style=MaterialTheme.typography.bodySmall)
         }
     }
     if(global!=null){
         Text(global.peer.name+" · "+global.status,style=MaterialTheme.typography.bodyMedium)
+        if(global.displaying||global.deciding){
+            Button(onClick={GlobalKeyboard.stop()}){Text(if(global.displaying)"结束电脑投屏" else "取消连接")}
+            return
+        }
         Text("退到桌面仍可使用。沿原路移回电脑，Esc 或锁屏停止。",style=MaterialTheme.typography.bodySmall)
         Row {
             Button(onClick={GlobalKeyboard.stop()}){Text("停止共享")}
@@ -300,6 +306,11 @@ import java.util.concurrent.atomic.AtomicReference
         }
     }
     HorizontalDivider(Modifier.padding(vertical=8.dp))
+    var showTest by remember(peer){mutableStateOf(false)}
+    if(!running&&!waiting&&incoming==null){
+        TextButton(onClick={showTest=!showTest}){Text(if(showTest)"收起测试区" else "仅测试本页键鼠")}
+        if(!showTest)return
+    }
     Text("仅本页测试",style=MaterialTheme.typography.titleMedium)
     if(!running&&!waiting&&incoming!=null){
         Text("电脑请求键鼠协同。仅允许本页测试区响应，离开即停。20 秒内未选择将自动忽略。",
@@ -353,4 +364,3 @@ import java.util.concurrent.atomic.AtomicReference
         }
     }
 }
-

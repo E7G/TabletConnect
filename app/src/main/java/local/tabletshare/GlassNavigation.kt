@@ -17,7 +17,6 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
     private val accent = if (night) 0xff7babff.toInt() else 0xff1765df.toInt()
     private val ink = if (night) 0xfff3f4f7.toInt() else 0xff16181d.toInt()
     private val material = FrameLayout(activity)
-    private val frost = ImageView(activity)
     private val lensClip = Path()
     private val lensClipBounds = RectF()
     private val pill = GlassLensView()
@@ -33,8 +32,6 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
     }
     private val activeItems = LinearLayout(activity)
     private var activeSnapshot: Bitmap? = null
-    private var source: View? = null
-    private var sample: Bitmap? = null
     private var index = 0
     private var position = 0f
     private var destination = 0f
@@ -50,7 +47,6 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
     private var pressVelocity = 0f
     private var pressDestination = 0f
     private var tracker: VelocityTracker? = null
-    private var needsCapture = false
     private var lastSelected = -1
     private val cell: Float get() = (width - dp(12)).coerceAtLeast(0) / 3f
     private fun dp(value: Int) = Ui.dp(activity, value.toFloat())
@@ -61,15 +57,12 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
         material.background = shell; material.clipToOutline = true; material.elevation = dp(8).toFloat()
         material.outlineAmbientShadowColor = 0x362c3444; material.outlineSpotShadowColor = 0x362c3444
         addView(material, LayoutParams(-1,-1))
-        frost.scaleType = ImageView.ScaleType.FIT_XY
-        frost.setRenderEffect(RenderEffect.createBlurEffect(dp(10).toFloat(), dp(10).toFloat(), Shader.TileMode.CLAMP))
-        material.addView(frost, LayoutParams(-1,-1))
         material.addView(View(activity).apply { setBackgroundColor(if (night) 0xa322242a.toInt() else 0x9cffffff.toInt()) }, LayoutParams(-1,-1))
         pill.elevation = dp(14).toFloat(); addView(pill, LayoutParams(1, dp(90)))
         items.setPadding(dp(6),dp(5),dp(6),dp(5))
         activeItems.setPadding(dp(6),dp(5),dp(6),dp(5))
-        val names = arrayOf("小米互传","妙享桌面","设置")
-        val assets = arrayOf("nav_share","nav_devices","nav_settings")
+        val names = arrayOf("设备中心","妙享桌面","设置")
+        val assets = arrayOf("nav_devices","nav_mirror","nav_settings")
         names.forEachIndexed { i, name ->
             val item = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER; isFocusable = true; contentDescription = name; setOnClickListener { select(i, true); choose.accept(i) } }
             val icon = ImageView(activity).apply { setImageResource(Ui.drawable(activity,assets[i]));setColorFilter(ink); importantForAccessibility=IMPORTANT_FOR_ACCESSIBILITY_NO }
@@ -84,29 +77,10 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
         }
         items.elevation=dp(12).toFloat();addView(items,LayoutParams(-1,-1));updateSelection()
     }
-    fun backdrop(view: View) { source=view;capture() }
-    /** Backdrop recording never competes with the finger or the release spring. */
-    fun capture() {
-        needsCapture=true
-        removeCallbacks(idleCapture)
-        if(!running && !pressed) postDelayed(idleCapture,140)
-    }
-    private val idleCapture=Runnable { if(!running && !pressed && needsCapture && isAttachedToWindow){needsCapture=false;refreshBackdrop()} }
-    private fun refreshBackdrop() {
-        val view=source ?: return
-        if (width==0 || height==0 || !isAttachedToWindow) return
-        val w=max(1,width/3);val h=max(1,height/3)
-        var bitmap=sample
-        if (bitmap==null || bitmap.width!=w || bitmap.height!=h) { bitmap=Bitmap.createBitmap(w,h,Bitmap.Config.ARGB_8888);sample=bitmap }
-        bitmap.eraseColor(if (night) 0xff222429.toInt() else 0xfff5f6f8.toInt())
-        val here=IntArray(2);val there=IntArray(2);getLocationInWindow(here);view.getLocationInWindow(there)
-        try { val canvas=Canvas(bitmap);canvas.scale(1/3f,1/3f);canvas.translate((there[0]-here[0]).toFloat(),(there[1]-here[1]).toFloat());view.draw(canvas);frost.setImageBitmap(bitmap);frost.invalidate() }
-        catch (_: RuntimeException) { frost.setImageDrawable(null) }
-    }
+    fun sync(tab:Int) { if (index!=tab) select(tab,true) }
     fun select(next: Int, animate: Boolean) {
         index=next.coerceIn(0,2);updateSelection();destination=cell*index
         if (!animate || !ValueAnimator.areAnimatorsEnabled()) { position=destination;velocity=0f;applyPose() } else startSpring()
-        capture()
     }
     private fun updateSelection() {
         if(index!=lastSelected){lastSelected=index;repeat(3){i->items.getChildAt(i).isSelected=i==index;items.getChildAt(i).stateDescription=if(i==index)"已选择" else null}}
@@ -121,7 +95,7 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
         items.invalidate()
     }
     private fun pressure(value: Boolean) {
-        pressed=value;pressDestination=if(value)1f else 0f;removeCallbacks(idleCapture)
+        pressed=value;pressDestination=if(value)1f else 0f
         if(ValueAnimator.areAnimatorsEnabled())startSpring() else {pressPosition=pressDestination;pressVelocity=0f;if(!moved){position=destination;velocity=0f};applyPose()}
     }
     private fun startSpring() { if(running)return;running=true;frameTime=0L;Choreographer.getInstance().postFrameCallback(spring) }
@@ -141,7 +115,7 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
             applyPose()
             val xDone=(pressed&&moved)||(abs(destination-position)<.15f&&abs(velocity)<.3f)
             val pDone=abs(pressDestination-pressPosition)<.0015f&&abs(pressVelocity)<.012f
-            if(xDone&&pDone){if(!(pressed&&moved)){position=destination;velocity=0f};pressPosition=pressDestination;pressVelocity=0f;running=false;applyPose();if(needsCapture&&!pressed)postDelayed(idleCapture,140)}
+            if(xDone&&pDone){if(!(pressed&&moved)){position=destination;velocity=0f};pressPosition=pressDestination;pressVelocity=0f;running=false;applyPose()}
             else Choreographer.getInstance().postFrameCallback(this)
         }
     }
@@ -163,13 +137,9 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
         private val edge = Paint(Paint.ANTI_ALIAS_FLAG).apply { style=Paint.Style.STROKE;strokeWidth=resources.displayMetrics.density*.75f }
         private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        private val texturePaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         private val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG)
-        private val matrix = Matrix()
         private val shadeMatrix = Matrix()
         private val shade = LinearGradient(0f,0f,0f,1f,intArrayOf(0x38424b5b,0x0f687480,0x00ffffff,0x30ffffff),floatArrayOf(0f,.2f,.46f,1f),Shader.TileMode.CLAMP)
-        private var texture: Bitmap? = null
-        private var textureShader: BitmapShader? = null
         private var light: Shader? = null
         private var lift = 0f
         init {
@@ -198,14 +168,6 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
             val amount=lift.coerceIn(0f,1f)
             val radius=visualBounds.height()/2
             val saved=canvas.save();canvas.clipPath(path)
-            // Sample the same backdrop as the shell. No capture or bitmap creation
-            // is performed on the touch/frame path.
-            sample?.let { bitmap ->
-                if(texture!==bitmap){texture=bitmap;textureShader=BitmapShader(bitmap,Shader.TileMode.CLAMP,Shader.TileMode.CLAMP)}
-                matrix.setScale(this@GlassNavigation.width.toFloat()/bitmap.width,this@GlassNavigation.height.toFloat()/bitmap.height)
-                matrix.postTranslate(-left-position,-top.toFloat());textureShader?.setLocalMatrix(matrix)
-                texturePaint.shader=textureShader;canvas.drawRoundRect(visualBounds,radius,radius,texturePaint)
-            }
             fill.shader=null
             fill.color=if(night)0xff3b3f47.toInt() else 0xffe5e6e9.toInt()
             fill.alpha=((1-amount)*255).roundToInt();canvas.drawRoundRect(visualBounds,radius,radius,fill)
@@ -255,5 +217,5 @@ class GlassNavigation(private val activity: Activity, private val choose: IntCon
     private fun rubber(excess:Float)=.35f*excess/(1+abs(excess)/dp(48))
     private fun cancelTouch(){pointer=-1;tracker?.recycle();tracker=null;pressure(false);select(index,true);parent?.requestDisallowInterceptTouchEvent(false)}
     override fun performClick():Boolean {super.performClick();return true}
-    override fun onDetachedFromWindow(){running=false;pointer=-1;pressed=false;moved=false;pressPosition=0f;pressDestination=0f;pressVelocity=0f;velocity=0f;Choreographer.getInstance().removeFrameCallback(spring);removeCallbacks(idleCapture);tracker?.recycle();tracker=null;super.onDetachedFromWindow()}
+    override fun onDetachedFromWindow(){running=false;pointer=-1;pressed=false;moved=false;pressPosition=0f;pressDestination=0f;pressVelocity=0f;velocity=0f;Choreographer.getInstance().removeFrameCallback(spring);tracker?.recycle();tracker=null;super.onDetachedFromWindow()}
 }

@@ -5,7 +5,6 @@ import android.app.*
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
-import android.os.PowerManager
 import android.os.SystemClock
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -33,8 +32,7 @@ internal class FileNotices {
         val nm=context.getSystemService(NotificationManager::class.java)
         val hints=PeerLinks.reminders
         val allowed=hints.isNotEmpty() && nm.areNotificationsEnabled() &&
-            context.getSystemService(PowerManager::class.java).isInteractive &&
-            !context.getSystemService(KeyguardManager::class.java).isDeviceLocked
+            context.transferUnlocked()
         posted.keys.toList().forEach { id ->
             if(!allowed || hints[id]==null){
                 posted.remove(id)?.let { it.tap.cancel();nm.cancel(it.tag,CODE) }
@@ -72,7 +70,7 @@ internal class FileNotices {
 /** A tap can redeem exactly the displayed hint once. It does not fetch a
  * manifest, cancel a text session or choose a new peer after reconnection. */
 class FileNoticeActivity:ComponentActivity(){
-    private var owned:TextSync.Grant?=null
+    private var owned by mutableStateOf<TextSync.Grant?>(null)
     override fun onCreate(savedInstanceState:Bundle?){
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -80,16 +78,17 @@ class FileNoticeActivity:ComponentActivity(){
         val entry=PeerLinks.reminders.entries.singleOrNull { it.value.token==token }
         val hint=entry?.value
         val peer=entry?.let { PeerLinks.states[it.key]?.target }
-        if(peer!=null && hint!=null && savedInstanceState==null &&
-            TextSync.channels[peer.id]===hint.channel && PeerLinks.clipboardRoute(peer)!=null &&
-            PcTextSync.current==null && TextSync.current==null && PeerLinks.lanInbox==null &&
-            getSystemService(PowerManager::class.java).isInteractive &&
-            !getSystemService(KeyguardManager::class.java).isDeviceLocked &&
-            hint.slot.remaining(hint.item,SystemClock.elapsedRealtime())>0L){
-            val g=TextSync.start(this,peer.id,false,true)
-            if(g!=null && g.notice===hint.item)owned=g
-            else if(g!=null)TextSync.end(g.id)
+        fun eligible()=peer!=null && hint!=null && savedInstanceState==null &&
+            PeerLinks.reminders[peer.id]===hint && TextSync.channels[peer.id]===hint.channel &&
+            PeerLinks.clipboardRoute(peer)!=null &&
+            TextSync.current==null && PeerLinks.lanInbox==null &&
+            transferUnlocked() &&
+            hint.slot.remaining(hint.item,SystemClock.elapsedRealtime())>0L
+        fun claim(){
+            if(peer!=null && hint!=null && eligible())
+                owned=TextSync.start(this,peer.id,false,true,expectedHint=hint)
         }
+        claim()
         setContentView(ComposeView(this).apply{
             setContent {
                 InterconnectivityTheme {

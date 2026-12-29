@@ -20,6 +20,12 @@ internal object AutoLinks {
         if(type!=4&&type!=14&&type!=21)return false
         return remembered(c,id,type,full)
     }
+    fun computerRadio(c:Context,id:String,type:Int,initial:String?,verified:String?,
+                      synced:Boolean,current:Boolean,child:Boolean):Boolean {
+        val records=prefs(c)
+        return ReconnectPolicy.computerRadio(records.getBoolean("enabled",true),id,type,
+            initial,verified,synced,current,records.getString(id,null),records.getString("paused_"+id,null),child)
+    }
     private fun remembered(c:Context,id:String,type:Int,full:String):Boolean {
         val binding="$type:$full"
         val records=prefs(c)
@@ -60,6 +66,10 @@ internal object AutoLinks {
         revision
         return centerBound(c,target,full)&&prefs(c).getString("ring_"+target.id,null)=="${target.type}:$full"
     }
+    fun hasLocateGrant(c:Context):Boolean {
+        val store=prefs(c)
+        return automatic(c).any { (id,binding) -> store.getString("ring_"+id,null)==binding }
+    }
     fun setRing(c:Context,target:LanDiscovery.Target,full:String,on:Boolean){
         if(PeerLinks.pinned(target)!=full || !centerBound(c,target,full))return
         if(on&&!FindPad.available(c))return
@@ -81,7 +91,7 @@ internal object AutoLinks {
         FindPad.release(target)
     }
     private fun android.content.SharedPreferences.Editor.removePeerGrants(id:String) =
-        remove(ReconnectPolicy.fileDirectKey(1,id)).remove(ReconnectPolicy.fileDirectKey(2,id)).remove("ring_"+id).remove("alarm_"+id)
+        remove(ReconnectPolicy.fileDirectKey(1,id)).remove(ReconnectPolicy.fileDirectKey(2,id)).remove("ring_"+id).remove("alarm_"+id).remove("pc_screen_"+id).remove("clip_text_"+id).remove("clip_send_"+id)
     fun enabled(c: Context): Boolean {
         revision
         return prefs(c).getBoolean("enabled",true)
@@ -122,12 +132,32 @@ internal object AutoLinks {
         if (!enabled(c) || !fullId.startsWith(target.id) || fullId.length != 64) return
         val binding=target.type.toString()+":"+fullId
         val change=prefs(c).getString(target.id,null)!=binding
-        prefs(c).edit().apply{if(change)remove("pad_keys_"+target.id).remove("keys_lan_"+target.id).removePeerGrants(target.id)}.putString(target.id,binding)
+        prefs(c).edit().apply{
+            if(change)remove("notify_files_"+target.id).remove("pad_keys_"+target.id)
+                .remove("keys_lan_"+target.id).removePeerGrants(target.id)
+        }.putString(target.id,binding)
             .putString("label_"+target.id,target.name).apply()
         revision++
     }
     // The policy is opt-in per certified computer. It never stores an input
     // session, an address, a request ticket or a process handle.
+    fun displayAllowed(c:Context,target:LanDiscovery.Target,full:String):Boolean{
+        revision
+        return rememberedComputer(c,target.id,target.type,full) && showPcActions(c,target.id,full) &&
+            prefs(c).getString("pc_screen_"+target.id,null)=="${target.type}:$full"
+    }
+    fun display(c:Context,target:LanDiscovery.Target,full:String,on:Boolean){
+        if(PeerLinks.pinned(target)!=full)return
+        val edit=prefs(c).edit()
+        if(on){
+            if(PeerLinks.route(target)==null||!rememberedComputer(c,target.id,target.type,full)||
+                !showPcActions(c,target.id,full))return
+            edit.putString("pc_screen_"+target.id,"${target.type}:$full")
+        }else edit.remove("pc_screen_"+target.id)
+        edit.apply()
+        revision++
+        if(!on)GlobalKeyboard.current?.takeIf{it.peer===target&&it.displaying}?.finish("已关闭后台投屏")
+    }
     fun keyboardAllowed(c:Context,target:LanDiscovery.Target,full:String):Boolean{
         revision
         return rememberedComputer(c,target.id,target.type,full) && showPcActions(c,target.id,full) &&
@@ -142,7 +172,7 @@ internal object AutoLinks {
         }else edit.remove("pad_keys_"+target.id).remove("keys_lan_"+target.id)
         edit.apply()
         revision++
-        if(!on&&GlobalKeyboard.current?.peer===target)GlobalKeyboard.stop()
+        if(!on&&GlobalKeyboard.current?.let{it.peer===target&&!it.displaying}==true)GlobalKeyboard.stop()
         GlobalKeyboard.refresh?.invoke()
     }
     fun preferLan(c:Context,target:LanDiscovery.Target,full:String):Boolean =
@@ -161,12 +191,64 @@ internal object AutoLinks {
     }
     fun setPcActions(c:Context,id:String,full:String,on:Boolean){
         val edit=prefs(c).edit()
-        if(on)edit.remove("hidden_actions_"+id) else edit.putString("hidden_actions_"+id,full).remove("pad_keys_"+id).remove("keys_lan_"+id)
+        if(on)edit.remove("hidden_actions_"+id) else edit.putString("hidden_actions_"+id,full).remove("pad_keys_"+id).remove("keys_lan_"+id).remove("pc_screen_"+id)
         edit.apply()
         revision++
     }
-    // A separate, explicit subscription to *new file notices only*. The
-    // binding includes device type and certified full ID, not the short alias.
+    // Persist only the choice for a certified peer. No address, clipboard or session.
+    fun backgroundText(c:Context,target:LanDiscovery.Target,full:String):Boolean {
+        revision
+        val records=prefs(c)
+        val id=target.id
+        val grant=records.getString("clip_text_"+id,null) ?: return false
+        return local.tabletshare.lyra.PcTextWindow.permits(enabled(c),id,target.type,full,
+            records.getString(id,null),records.getString("paused_"+id,null),grant)
+    }
+    fun setBackgroundText(c:Context,target:LanDiscovery.Target,full:String,on:Boolean):Boolean {
+        val id=target.id
+        val binding=target.type.toString()+":"+full
+        val key="clip_text_"+id
+        val records=prefs(c)
+        if(on) {
+            if(PeerLinks.pinned(target)!=full || PeerLinks.clipboardRoute(target)==null ||
+                automatic(c)[id]!=binding)return false
+            records.edit().putString(key,binding).apply()
+        }else {
+            if(records.getString(key,null)!=binding)return false
+            records.edit().remove(key).remove("clip_send_"+id).apply()
+        }
+        revision++
+        return true
+    }
+    // Separate ROM consent. A receive-only preference must never imply sending.
+    fun outgoing(c:Context,g:PcTextSync.Grant):String? {
+        revision
+        val entry=prefs(c).getString("clip_send_"+g.peer.id,null) ?: return null
+        val token=entry.substringAfterLast(':')
+        return token.takeIf { entry==RomClipboard.binding(g)+":"+token &&
+            backgroundText(c,g.peer,g.full) && PeerLinks.pinned(g.peer)==g.full &&
+            TextSync.channels[g.peer.id]===g.channel }
+    }
+    fun setOutgoing(c:Context,g:PcTextSync.Grant,token:String?):Boolean {
+        if(PeerLinks.pinned(g.peer)!=g.full || TextSync.channels[g.peer.id]!==g.channel ||
+            !backgroundText(c,g.peer,g.full))return false
+        val key="clip_send_"+g.peer.id
+        val edit=prefs(c).edit()
+        if(token==null)edit.remove(key)
+        else if(runCatching{java.util.UUID.fromString(token).toString()==token}.getOrDefault(false))
+            edit.putString(key,RomClipboard.binding(g)+":"+token)
+        else return false
+        edit.apply()
+        revision++
+        return true
+    }
+    fun clearBackgroundText(c:Context) {
+        val records=prefs(c)
+        val edit=records.edit()
+        records.all.keys.filter{it.startsWith("clip_text_")||it.startsWith("clip_send_")}.forEach{edit.remove(it)}
+        edit.apply()
+        revision++
+    }
     fun fileReminders(c:Context, id:String, binding:String):Boolean {
         revision
         return enabled(c) && prefs(c).getString(id,null)==binding &&
@@ -208,12 +290,14 @@ internal object AutoLinks {
         if (on) restore(c)
         else PeerLinks.stopAll(c)
     }
-    fun restore(c: Context) {
+    fun restore(c: Context,visible:Boolean=false) {
         if (!c.getSystemService(UserManager::class.java).isUserUnlocked ||
             c.needsLan() || automatic(c).isEmpty()) return
         runCatching { c.startForegroundService(Intent(c,PeerLinkService::class.java)
-            .setAction("local.tabletshare.RESTORE")) }
+            .setAction(if(visible && c is android.app.Activity && !c.isFinishing && !c.isDestroyed)
+                VISIBLE_RESTORE else "local.tabletshare.RESTORE")) }
     }
+    const val VISIBLE_RESTORE="local.tabletshare.VISIBLE_RESTORE"
 }
 
 class AutoLinkReceiver : BroadcastReceiver() {
@@ -222,4 +306,3 @@ class AutoLinkReceiver : BroadcastReceiver() {
             intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) AutoLinks.restore(c)
     }
 }
-

@@ -20,7 +20,8 @@ internal object CenterPanelState {
     // short routing hint; it cannot transfer ownership across a rebind.
     private val samples=mutableStateMapOf<LanDiscovery.Target,Sample>()
     private val declines=mutableStateMapOf<LanDiscovery.Target,Int>()
-    val clients=mutableMapOf<LanDiscovery.Target,CenterDuplex>()
+    val clients=mutableStateMapOf<LanDiscovery.Target,CenterDuplex>()
+    val reconnect=mutableStateMapOf<LanDiscovery.Target,()->String>()
     private val watchers=java.util.concurrent.ConcurrentHashMap<LanDiscovery.Target,MutableSet<Any>>()
     fun visible(t:LanDiscovery.Target)=watchers.containsKey(t)
     private val manual=mutableSetOf<LanDiscovery.Target>()
@@ -31,7 +32,9 @@ internal object CenterPanelState {
         if(PeerLinks.pinned(t)!=null)declines[t]=status
     }
     fun refusal(t:LanDiscovery.Target)=declines[t]
+    fun clearRefusal(t:LanDiscovery.Target){declines.remove(t)}
     fun remove(t:LanDiscovery.Target){
+        reconnect.remove(t)
         samples.remove(t);clients.remove(t);declines.remove(t);watchers.remove(t);manual.remove(t)
     }
     fun recent(t:LanDiscovery.Target)=(samples[t]?.expires?:0L)>SystemClock.elapsedRealtime()
@@ -85,6 +88,10 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
             AutoLinks.centerBound(c,t,pin)
         check(active())
         val identity=computerIdentity(c,t,pin)
+        if(t.type==1&&method==CenterChannel.POWER){
+            return@runInterruptible parent.refreshPhonePower(centerIdentity(c),identity,
+                identity.discoveryId,Build.MODEL){active()}
+        }
         lateinit var channel:LyraChannel
         var response:ByteArray?=null
         var sent=false
@@ -113,7 +120,9 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
     if(PeerLinks.pinned(t)!=pin||TextSync.channels[t.id]!==parent)return "连接已变化，请重新选择设备"
     val code=CenterChannel.response(method,answer)
     if(method==CenterChannel.POWER){
-        CenterPanelState.record(t,code,answer[4].toInt())
+        // Every phone path now records the accepted sample via Host.observed.
+        // A joined read must not overwrite a newer cable event or renew its TTL.
+        if(t.type!=1)CenterPanelState.record(t,code,answer[4].toInt())
         return "已更新电量"
     }
     return when(code){
@@ -137,6 +146,7 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
     val alarm=AutoLinks.alarmAllowed(c,target,pin)
     val ready=AutoLinks.centerBound(c,target,pin)
     val handheld=target.type==1||target.type==2
+    val listening=CenterPanelState.clients[target]?.cardOnly==true
     fun send(method:Int){
         if(busy||PeerLinks.pinned(target)!=pin)return
         busy=true;note="正在连接设备…"
@@ -168,32 +178,64 @@ private suspend fun centerRequest(c:Context,t:LanDiscovery.Target,pin:String,met
     if(handheld) {
         Row(verticalAlignment=Alignment.CenterVertically){
             Text(power?.label?:if(refusal!=null)"暂未获取电量" else "电量待查询",modifier=Modifier.weight(1f),color=deviceTextColor())
-            TextButton(enabled=ready&&!busy,onClick={send(CenterChannel.POWER)}){Text("刷新电量")}
+            TextButton(enabled=ready&&!busy&&!listening,onClick={send(CenterChannel.POWER)}){Text("刷新电量")}
         }
         power?.source?.let{Text(it,style=MaterialTheme.typography.bodySmall,color=deviceTextColor())}
-        if(ready&&refusal!=null&&!busy){
+        if(ready&&refusal!=null&&!busy&&CenterPanelState.clients[target]==null){
             val code=if(refusal in 0..65535)"（$refusal）" else ""
-            Text("对方未接受设备状态请求$code。可在对方的融合设备中心点选此平板。",style=MaterialTheme.typography.bodySmall)
+            Text(if(target.type==1&&ring)"手机已同步，但未接受电量和查找连接$code。同类平板可能共用名额，不影响基础连接。"
+                else "对方未接受设备状态请求$code。可在对方的融合设备中心点选此平板。",style=MaterialTheme.typography.bodySmall)
         }
         Row{
-            FilledTonalButton(enabled=ready&&!busy,onClick={confirm=true}){Text("响铃查找")}
-            TextButton(enabled=ready&&!busy,onClick={send(CenterChannel.STOP)}){Text("停止对方响铃")}
-            TextButton(enabled=ready&&!busy,onClick={send(CenterChannel.STATUS)}){Text("状态")}
+            FilledTonalButton(enabled=ready&&!busy&&!listening,onClick={confirm=true}){Text(if(target.type==1)"查找手机" else "响铃查找")}
+            TextButton(enabled=ready&&!busy&&!listening,onClick={send(CenterChannel.STOP)}){Text("停止对方响铃")}
+            TextButton(enabled=ready&&!busy&&!listening,onClick={send(CenterChannel.STATUS)}){Text("状态")}
         }
     }
     Row(verticalAlignment=Alignment.CenterVertically){
-        Text("允许这台设备响铃查找本机",Modifier.weight(1f),color=deviceTextColor(),style=MaterialTheme.typography.bodyMedium)
+        Text(if(target.type==1)"允许这台手机响铃查找本平板" else "允许这台设备响铃查找本机",Modifier.weight(1f),color=deviceTextColor(),style=MaterialTheme.typography.bodyMedium)
         Switch(checked=ring,enabled=ready&&(ring||FindPad.available(c)),onCheckedChange={AutoLinks.setRing(c,target,pin,it)})
     }
     if(ring)Row(verticalAlignment=Alignment.CenterVertically){
         Text("振动时也响铃 · 使用闹钟音量",Modifier.weight(1f),color=deviceTextColor(),style=MaterialTheme.typography.bodyMedium)
         Switch(checked=alarm,enabled=ready,onCheckedChange={AutoLinks.setAlarm(c,target,pin,it)})
     }
+    if(ready&&ring&&!FindPad.playing){
+        val seconds by produceState(FindPad.cooldownSeconds(),target,pin){
+            while(true){
+                value=FindPad.cooldownSeconds()
+                if(value==0)break
+                delay(250)
+            }
+        }
+        if(seconds>0)Text("本机已停止响铃，${seconds} 秒后可再次查找。无需重复点按。",
+            style=MaterialTheme.typography.bodyMedium,color=deviceTextColor())
+    }
+    if(ready&&ring&&target.type==1){
+        val client=CenterPanelState.clients[target]
+        val connect=CenterPanelState.reconnect[target]
+        if(client!=null){
+            Text(client.locateHint,style=MaterialTheme.typography.bodyMedium,color=deviceTextColor())
+            if(client.visitSeconds>0)TextButton(onClick={client.endWait()}){
+                Text("结束等待（剩余 ${client.visitSeconds} 秒）")
+            }
+        }
+        else {
+            Text(if(refusal!=null)"正在等待手机主动连接。如需立即重新申请，可手动修复。"
+                else "手机同步后，可直接在手机的融合设备中心打开本平板。若查找按钮缺失，再尝试修复连接。",style=MaterialTheme.typography.bodySmall,color=deviceTextColor())
+            TextButton(enabled=!busy&&connect!=null,onClick={
+                if(PeerLinks.pinned(target)==pin)note=connect?.invoke().orEmpty()
+            }){Text("修复手机设备中心连接")}
+        }
+    }
     Text(when{
         !ready -> "自动重连关闭或已暂停，设备状态共享不可用"
         !FindPad.available(c) -> "请先开启通知，以便在本机停止响铃"
+        target.type==1&&!ring -> "开启后，在手机的融合设备中心重新打开本平板卡片，查看「响铃查找」。"
         alarm -> "仅此设备 · 锁屏可查找，渐强播放，最长 20 秒。静音、勿扰、通话或闹钟音量为零时不响。"
         else -> "仅此设备 · 最长 20 秒。默认跟随通知音量，振动或静音模式下不响。"
     },style=MaterialTheme.typography.bodySmall)
+    if(ring&&android.os.Build.VERSION.SDK_INT>=37)
+        Text("重启平板或更新应用后，请打开一次跨端智联，再回到桌面，以恢复后台响铃。",style=MaterialTheme.typography.bodySmall)
     if(note.isNotEmpty()&&(note!="已更新电量"||power!=null))Text(note,style=MaterialTheme.typography.bodySmall)
 }

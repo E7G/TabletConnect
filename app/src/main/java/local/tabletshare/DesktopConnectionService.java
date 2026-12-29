@@ -29,6 +29,9 @@ public final class DesktopConnectionService extends Service {
  @Override public void onCreate(){super.onCreate();listeners.add(appTrial);}
  private final Map<Integer,AppScreen> screens=new LinkedHashMap<>();
  private final Map<Integer,ImageReader> parking=new HashMap<>();
+ // Main-thread admission check for explicit launches from phone reminders.
+ private static boolean desktopBusy;
+ static boolean desktopBusy(){return desktopBusy;}
  private DesktopSession session;private LanDiscovery.Target target;
  private DesktopFloatingWindow floating;
  private final Map<Integer,DesktopFloatingWindow> appFloating=new LinkedHashMap<>();
@@ -91,7 +94,7 @@ public final class DesktopConnectionService extends Service {
    public void notice(String text){dispatch(token,l->l.notice(text));}
    public void appOpenFailed(String app,String reason){dispatch(token,l->l.appOpenFailed(app,reason));}
    public void appIcon(String app,byte[] icon){dispatch(token,l->l.appIcon(app,icon));}
-  },lease,linked?parent:null);session.start();return session;
+  },lease,linked?parent:null);desktopBusy=true;session.start();return session;
  }
  public void ownMain(){mainOwned=true;}
  public void leaveMain(boolean changing){if(changing)return;mainOwned=false;finishIfUnused();}
@@ -133,7 +136,7 @@ public final class DesktopConnectionService extends Service {
    android.widget.Toast.makeText(this,"无法打开手机应用窗口，请回到跨端智联重试",android.widget.Toast.LENGTH_LONG).show();
   }
  }
- public void disconnect(String reason){dismissFloating();for(DesktopFloatingWindow window:new ArrayList<>(appFloating.values()))window.close();appFloating.clear();DesktopSession old=session;session=null;epoch++;status=reason;catalogLoaded=false;screens.clear();apps=new ArrayList<>();recent=new ArrayList<>();if(old!=null)old.close();for(ImageReader reader:parking.values())reader.close();parking.clear();for(DesktopSession.Listener listener:new ArrayList<>(listeners))listener.ended(reason);stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
+ public void disconnect(String reason){dismissFloating();for(DesktopFloatingWindow window:new ArrayList<>(appFloating.values()))window.close();appFloating.clear();DesktopSession old=session;session=null;desktopBusy=false;epoch++;status=reason;catalogLoaded=false;screens.clear();apps=new ArrayList<>();recent=new ArrayList<>();if(old!=null)old.close();for(ImageReader reader:parking.values())reader.close();parking.clear();for(DesktopSession.Listener listener:new ArrayList<>(listeners))listener.ended(reason);stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();}
  @Override public void onTaskRemoved(Intent root){
   if(root!=null&&root.getComponent()!=null){
    String name=root.getComponent().getClassName();

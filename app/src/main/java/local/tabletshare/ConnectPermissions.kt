@@ -13,7 +13,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import local.tabletshare.ui.ActionRow
-
 /** Core LAN and transfer notifications only. No clipboard, BLE, overlay or input grants. */
 @Composable
 internal fun ConnectPermissions(host: MainActivity) {

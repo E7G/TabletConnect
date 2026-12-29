@@ -8,7 +8,8 @@ import static local.tabletshare.lyra.LyraProtocol.*;
 import static local.tabletshare.lyra.LyraExpress.*;
 import static local.tabletshare.lyra.ContinuityText.*;
 
-final class ClipboardBatchCheck {
+public final class ClipboardBatchCheck {
+ public static void main(String[] args)throws Exception{run();}
  private static void ok(boolean b){if(!b)throw new AssertionError();}
  private static byte[] row(int n,String name,long length){
   return bytes(3,concat(number(1,n),bytes(2,concat(text(1,name),number(2,length)))));
@@ -93,6 +94,69 @@ final class ClipboardBatchCheck {
   ok(!unknown.consumeOptionalEnd(chunk(1,1,new byte[0])));
   System.out.println("PASS: 127 clipboard selections, 448 exact indexed requests, 512 MiB chosen limit, declared vs EOF, strict optional tail");
  }
+ private static void sameNames()throws Exception{
+  String[] wire={"copy.bin","copy.bin","COPY.bin","copy (1).bin","é.txt","e\u0301.txt","single"};
+  String[] local={"copy.bin","copy (2).bin","COPY (3).bin","copy (1).bin","é.txt","e\u0301 (1).txt","single"};
+  int[] sizes={2,2,0,1,3,3,4};
+  byte[][] rows=new byte[wire.length][];
+  for(int i=0;i<rows.length;i++)rows[6-i]=row(i,wire[i],sizes[i]);
+  for(int mask=1;mask<=127;mask++){
+   ClipboardFile f=new ClipboardFile(22);f.requestInfo();
+   var info=f.readManifest(response(rows),7);
+   int bytes=0;
+   for(int i=0;i<7;i++){
+    ok(info.get(i).name.equals(local[i])&&info.get(i).size==sizes[i]);
+    if((mask&(1<<i))!=0)bytes+=sizes[i];
+   }
+   ok(f.select(mask)==bytes);
+   int previous=-1;
+   for(int i=0;i<7;i++){
+    if((mask&(1<<i))==0)continue;
+    int id=71+i,n=sizes[i],key=i;
+    ok(f.index()==i&&Arrays.equals(f.fetch(),concat(number(1,4),bytes(6,concat(number(1,22),number(2,i))))));
+    if(i!=3&&i!=6)denied(()->f.acceptOffer(offer(id,n,"")));
+    if(!wire[i].equals(local[i]))denied(()->f.acceptOffer(offer(id,n,local[key])));
+    if(i==1&&(mask&1)!=0)denied(()->f.acceptOffer(offer(71,n,wire[key])));
+    if(i==5)denied(()->f.acceptOffer(offer(id,n,wire[4])));
+    denied(()->f.acceptOffer(offer(id,n+1,wire[key])));
+    if(previous>=0)ok(f.consumeOptionalEnd(chunk(71+previous,sizes[previous],new byte[0])));
+    byte[] accepted=f.acceptOffer(offer(id,n,i==6?"":wire[i]));
+    ok(intField(parse(accepted),0)==id&&intField(parse(accepted),1)==2);
+    ByteArrayOutputStream sink=new ByteArrayOutputStream();
+    byte[] pattern=new byte[n];Arrays.fill(pattern,(byte)id);
+    if(n>0){
+     denied(()->f.append(chunk(id-1,0,pattern),sink));
+     f.append(chunk(id,0,pattern),sink);
+    }
+    ok(f.complete()&&Arrays.equals(pattern,sink.toByteArray())&&intField(parse(f.receipt()),0)==id);
+    previous=i;
+   }
+   ok(f.index()==-1);denied(()->f.fetch());
+  }
+  // Unknown length still needs EOF. A repeated task from a single-name
+  // item cannot be rebound to a colliding item, or the other way around.
+  ClipboardFile mixed=new ClipboardFile(22);mixed.requestInfo();
+  mixed.readManifest(response(row(0,"x",1),row(1,"y",1),row(2,"x",1)),3);
+  mixed.select(7);
+  for(int i=0;i<3;i++){
+   mixed.fetch();String name=i==1?"y":"x";
+   if(i>0)denied(()->mixed.acceptOffer(offer(8,-1,name)));
+   if(i==2)denied(()->mixed.acceptOffer(offer(9,-1,name)));
+   mixed.acceptOffer(offer(8+i,-1,name));
+   var sink=new ByteArrayOutputStream();
+   mixed.append(chunk(8+i,0,new byte[]{(byte)i}),sink);
+   denied(()->mixed.receipt());
+   mixed.append(chunk(8+i,1,new byte[0]),sink);
+   ok(sink.toByteArray()[0]==i&&intField(parse(mixed.receipt()),0)==8+i);
+  }
+  String limit="文".repeat(83)+"ab.txt";
+  ClipboardFile longNames=new ClipboardFile(22);longNames.requestInfo();
+  var items=longNames.readManifest(response(row(0,limit,1),row(1,limit,2)),2);
+  ok(items.get(0).name.equals(limit)&&items.get(1).originalName.equals(limit));
+  ok(items.get(1).name.endsWith(" (1).txt")&&items.get(1).name.getBytes("UTF-8").length<=240);
+  reject(1,response(row(0,limit+"a",1)));
+  System.out.println("PASS: 127 colliding clipboard selections, exact labels, reserved suffixes, isolated streams, stale task and EOF");
+ }
  private static void images()throws Exception{
   for(int i=0;i<256;i++){
    byte[] frame=frame(new byte[]{0,2,0x26,45,(byte)i,2,7,8});
@@ -164,7 +228,7 @@ final class ClipboardBatchCheck {
   try{file.fetch();throw new AssertionError("extra fetch");}catch(IOException expected){}
   byte[] a=row(0,"sample.bin",10),b=row(1,"other.bin",20);
   reject(1,response(a,b));reject(2,response(a));reject(2,response(a,a));
-  reject(2,response(a,row(2,"extra",1)));reject(2,response(a,row(1,"SAMPLE.bin",5)));
+  reject(2,response(a,row(2,"extra",1)));sameNames();
   reject(2,response(a,row(1,"folder/file",2)));reject(2,response(a,row(1,".hidden",9)));
   reject(2,response(a,row(1,"negative.bin",-1)));
   selections(rows);
